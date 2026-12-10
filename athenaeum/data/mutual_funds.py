@@ -134,7 +134,8 @@ def parse_navall(text: str) -> list[dict]:
                 cols = {name.lower(): i for i, name in enumerate(parts)}
                 continue
             # No header seen: assume the older 6-column layout.
-            cols = {"scheme code": 0, "scheme name": 3, "net asset value": 4, "date": 5}
+            cols = {"scheme code": 0, "isin div payout/ isin growth": 1, "isin div reinvestment": 2,
+                    "scheme name": 3, "net asset value": 4, "date": 5}
 
         def col(key, default=""):
             for name, idx in cols.items():
@@ -152,8 +153,10 @@ def parse_navall(text: str) -> list[dict]:
             nav = float(col("net asset value").replace(",", ""))
         except ValueError:
             nav = None
+        isins = [i for i in (col("isin div payout"), col("isin div reinvest")) if re.match(r"^IN[A-Z0-9]{10}$", i or "")]
         rows.append({
             "code": int(code),
+            "isins": isins,
             "name": name,
             "plan": plan,
             "option": option,
@@ -303,6 +306,16 @@ def fetch_peer_histories(peer_codes: tuple, plan_kind: str | None):
                 continue
         out.append((code, name or f"Scheme {code}", series))
     return out
+
+
+def find_variant(rows: list[dict], fund: dict, plan_kind: str, option_kind: str) -> dict | None:
+    """Another plan/option of the same fund (same name and category)."""
+    name = (fund.get("name") or "").strip().lower()
+    for r in rows:
+        if (r.get("name") or "").strip().lower() == name and r.get("category_key") == fund.get("category_key") \
+                and r.get("plan_kind") == plan_kind and r.get("option_kind") == option_kind:
+            return r
+    return None
 
 
 def find_twin(rows: list[dict], fund: dict, want_plan: str) -> dict | None:

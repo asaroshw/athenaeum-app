@@ -220,6 +220,18 @@ st.markdown(f"""
         background-color: {CARD_BG} !important; border: 1px solid {BORDER} !important;
         border-radius: 12px !important;
     }}
+    /* Mutual fund search results: a list of clickable fund names that
+       replaces the search box (tertiary buttons, styled as list rows). */
+    .st-key-mf_results button[kind="tertiary"] {{
+        justify-content: flex-start !important; text-align: left; padding: 9px 12px;
+        border-radius: 8px; color: {TEXT} !important; min-height: 0;
+    }}
+    .st-key-mf_results button[kind="tertiary"] > div,
+    .st-key-mf_results button[kind="tertiary"] [data-testid="stMarkdownContainer"] {{
+        width: 100%; justify-content: flex-start !important; text-align: left;
+    }}
+    .st-key-mf_results button[kind="tertiary"] p {{ text-align: left; font-size: 0.95em; }}
+    .st-key-mf_results button[kind="tertiary"]:hover {{ background: {CARD_BG_HOVER}; color: {ACCENT} !important; }}
     .swf-card-title {{
         font-family: 'Lora', Georgia, serif; font-weight: 600; font-size: 1.05em;
         color: {TEXT}; margin: 2px 0 4px 0;

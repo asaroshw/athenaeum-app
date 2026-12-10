@@ -454,6 +454,45 @@ def safety_checks(st_: dict, pos: dict, mdd_all: dict | None) -> list:
     return checks
 
 
+SMALL_FUND_CR = 500          # below this a fund is more likely to be merged or wound up
+TOP_CREDIT_SHARE = 80        # % of a debt fund's bonds+cash that should be top-rated
+
+
+def details_safety_checks(details: dict | None, cls: str) -> list:
+    """Extra Safety checks from the fund's own disclosures (Tickertape):
+    fund size for every fund, and bond credit quality for debt funds."""
+    if not details:
+        return []
+    checks = []
+    size = details.get("fund_size_cr")
+    if size is not None:
+        checks.append((f"Not a very small fund (₹{SMALL_FUND_CR} Cr or more)", size >= SMALL_FUND_CR,
+                       f"Manages {inr(size)} Cr. Very small funds are more likely to be merged or closed."))
+    credit = details.get("credit")
+    if cls == "debt" and credit:
+        top, low = credit["top"], credit["low"]
+        checks.append(("Mostly top-rated bonds", top >= TOP_CREDIT_SHARE,
+                       f"{top:.0f}% is in AAA-rated bonds, government securities or cash; "
+                       f"{low:.0f}% is in lower-rated (A or below, or unrated) bonds."))
+    return checks
+
+
+def fee_check(details: dict | None, plan_kind: str | None) -> list:
+    """Yearly fee against similar funds, Direct plan vs Direct plans on the
+    same measure. Skipped for Regular plans: Tickertape's figure is the
+    Direct plan's, which would flatter them."""
+    if not details or plan_kind == "regular":
+        return []
+    fee, total = details.get("fee_base"), details.get("fee_total")
+    peer_fees = [p["fee_base"] for p in details.get("peers") or [] if p.get("fee_base") is not None]
+    if fee is None or len(peer_fees) < 3:
+        return []
+    med = float(np.median(peer_fees))
+    all_in = f"All-in yearly fee {total:.2f}%. " if total is not None else ""
+    return [("Lower fee than similar funds", fee <= med,
+             f"{all_in}On a like-for-like basis it's {fee:.2f}% vs {med:.2f}% for {len(peer_fees)} similar funds (Direct plans).")]
+
+
 def cost_checks(plan_kind: str | None, option_kind: str | None, twin_gap: float | None) -> list:
     checks = []
     if plan_kind == "direct":
@@ -595,11 +634,13 @@ def growth_of_10k(fund: pd.Series, nifty: pd.Series | None, peers: list, years: 
 # ---------------------------------------------------------------------------
 
 def build_fund_report(fund: dict, meta: dict, series: pd.Series, peers: list,
-                      nifty: pd.Series | None = None, twin: dict | None = None) -> dict:
+                      nifty: pd.Series | None = None, twin: dict | None = None,
+                      details: dict | None = None) -> dict:
     """fund: the AMFI row; meta: mfapi.in meta; series: NAV history;
     peers: [(code, name, NAV series)]; nifty: Nifty 50 closes;
     twin: {'plan_kind': 'direct'|'regular', 'series': NAV series} for the
-    other plan of the same fund, if found."""
+    other plan of the same fund, if found; details: fund page data from
+    data/tickertape.py (holdings, fee, size, ratings), or None."""
     name = fund.get("name") or meta.get("scheme_name")
     plan_kind = fund.get("plan_kind") or classify_plan(None, name)
     option_kind = fund.get("option_kind") or classify_option(None, name)
@@ -637,8 +678,8 @@ def build_fund_report(fund: dict, meta: dict, series: pd.Series, peers: list,
         "Returns": returns_checks(st_, cls, sip),
         "Peers": peer_checks(pos, st_, nifty_stats, use_nifty, n_peers),
         "Consistency": consistency_checks(st_, cls, roll1, roll3, nifty_roll1, use_nifty),
-        "Safety": safety_checks(st_, pos, mdd_all),
-        "Cost": cost_checks(plan_kind, option_kind, twin_gap),
+        "Safety": safety_checks(st_, pos, mdd_all) + details_safety_checks(details, cls),
+        "Cost": cost_checks(plan_kind, option_kind, twin_gap) + fee_check(details, plan_kind),
     }
     axis_scores = {a: score_from_checks(checks[a])[0] for a in AXES}
     verdict = fund_verdict(axis_scores, st_, pos, checks, plan_kind, option_kind, n_peers,
@@ -657,7 +698,7 @@ def build_fund_report(fund: dict, meta: dict, series: pd.Series, peers: list,
         "launch_date": series.index[0] if len(series) else None,
         "stats": st_, "nifty": nifty_stats, "sip": sip, "sip3": sip_result(series, 3),
         "max_drawdown": mdd_all, "rolling1": roll1, "rolling3": roll3, "nifty_rolling1": nifty_roll1,
-        "positions": pos, "n_peers": n_peers, "peer_rows": peer_rows,
+        "positions": pos, "n_peers": n_peers, "peer_rows": peer_rows, "details": details,
         "better_peers": better, "top_peers": top_peers, "twin_gap": twin_gap,
         "checks": checks, "axis_scores": axis_scores, "verdict": verdict,
         "growth_chart": growth_of_10k(series, nifty if use_nifty else None, [p[2] for p in peers]),

@@ -324,6 +324,20 @@ def _algorithmic_fallback_mf_summary(report: dict) -> str:
     return "\n\n".join(lines)
 
 
+def _mf_details_txt(d: dict | None) -> str:
+    if not d:
+        return "Fund details (fee, holdings, managers): unavailable."
+    top = ", ".join(f"{h['name']} {h['weight']:.1f}%" for h in (d.get("holdings") or [])[:5])
+    credit = d.get("credit")
+    credit_txt = (f" Bond quality: {credit['top']:.0f}% top-rated/government/cash, {credit['low']:.0f}% lower-rated."
+                  if credit else "")
+    return (f"Fund details (Tickertape, as of {d.get('as_of')}): yearly fee {d.get('fee_total')}% all-in; "
+            f"fund size ₹{d.get('fund_size_cr')} Cr; exit load: {(d.get('exit_load_text') or 'n/a')[:120]}; "
+            f"benchmark {d.get('benchmark')}; {d.get('n_holdings')} holdings, top 10 = {d.get('top10_weight') or 0:.0f}% of the fund; "
+            f"top holdings: {top or 'n/a'}; yield (debt funds): {d.get('ytm') or 'n/a'}%;{credit_txt} "
+            f"managers: {', '.join(m['name'] for m in d.get('managers') or []) or 'n/a'}.")
+
+
 def mf_ai_summary(report: dict) -> str:
     """Short plain-English explanation of a mutual fund report. The model's
     verdict is passed in and the AI is told to stay consistent with it — it
@@ -343,9 +357,9 @@ def mf_ai_summary(report: dict) -> str:
             "Write exactly three short sections with these bold headings: **How it has done**, "
             "**Watch out for**, **Should you invest?**. Keep the whole thing under 200 words. "
             "Your answer to 'Should you invest?' must agree with the model verdict you are given. "
-            "Use only the numbers given; do not invent any. Mention once that the free data used here "
-            "doesn't include the fund's yearly fee (expense ratio), its holdings or fund manager changes, "
-            "and that past returns don't guarantee future ones."
+            "Use only the numbers given; do not invent any. If fund details (fee, holdings, managers) are "
+            "given, use them; if they are marked unavailable, say once that the fee and holdings couldn't be "
+            "checked. Mention once that past returns don't guarantee future ones."
         )
         checks_txt = "; ".join(f"{c[0]}: {'yes' if c[1] else 'no'} ({c[2]})"
                                for axis in report["checks"].values() for c in axis if c[1] is not None)
@@ -359,6 +373,7 @@ def mf_ai_summary(report: dict) -> str:
             f"typical similar fund grew {_fmt_pct(p3.get('median'))} a year.\n"
             f"Worst fall in last 3 years: {_fmt_pct(st_.get('mdd3'))}. How bumpy (yearly swing): {_fmt_pct(st_.get('vol3'))}.\n"
             f"Checks: {checks_txt}\n"
+            f"{_mf_details_txt(report.get('details'))}\n"
             f"Model verdict: {v['label']} — {v['headline']} Suggested actions: {' '.join(v['actions']) or 'none'}."
         )
         resp = client.models.generate_content(

@@ -10,8 +10,9 @@ import streamlit as st
 from athenaeum.config import TEXT, TEXT_BODY, MUTED, BORDER, GREEN, RED, MF_RISK_FREE_PCT
 from athenaeum.data.mutual_funds import (
     MAX_PEERS, classify_plan, display_label, fetch_nav_history, fetch_nifty50_history,
-    fetch_peer_histories, fetch_scheme_list, find_twin, search_schemes, select_peer_candidates,
+    fetch_peer_histories, fetch_scheme_list, find_twin, find_variant, search_schemes, select_peer_candidates,
 )
+from athenaeum.data.tickertape import fetch_fund_details
 from athenaeum.models.mutual_fund_analysis import (
     AXES, GOOD_RETURN, build_fund_report, calendar_year_returns, inr, is_equity_category,
 )
@@ -34,7 +35,7 @@ C_PEER = "#8D94A3"
 NAV_ITEMS = [
     ("Overview", "mf-sec-overview"), ("1. Returns", "mf-sec-1"), ("2. vs Similar Funds", "mf-sec-2"),
     ("3. Consistency", "mf-sec-3"), ("4. Safety", "mf-sec-4"), ("5. Cost", "mf-sec-5"),
-    ("6. Verdict", "mf-sec-6"),
+    ("6. Inside the Fund", "mf-sec-6"), ("7. Verdict", "mf-sec-7"),
 ]
 
 
@@ -155,6 +156,37 @@ def drawdown_chart(dd: pd.Series):
     return fig
 
 
+def bars_chart(items, height=None, suffix="%"):
+    """Horizontal bars for one series (sector or asset weights), biggest on top."""
+    items = list(items)[::-1]
+    fig = go.Figure(go.Bar(
+        x=[v for _, v in items], y=[k for k, _ in items], orientation="h",
+        marker=dict(color=C_FUND, cornerradius=4), text=[f"{v:.1f}{suffix}" for _, v in items],
+        textposition="outside", textfont=dict(color=TEXT, size=12), cliponaxis=False,
+        hovertemplate="%{y}: %{x:.1f}" + suffix + "<extra></extra>"))
+    _layout(fig, height or max(160, 34 * len(items) + 40))
+    fig.update_layout(showlegend=False, margin=dict(t=10, b=10, l=10, r=50), bargap=0.35)
+    fig.update_xaxes(visible=False)
+    fig.update_yaxes(gridcolor="rgba(0,0,0,0)", ticksuffix="  ", tickfont=dict(color=TEXT))
+    return fig
+
+
+def credit_chart(credit: dict):
+    parts = [("Top-rated (AAA, government, cash)", credit["top"], GREEN),
+             ("AA range", credit["mid"], "#F59E0B"), ("A or below / unrated", credit["low"], RED)]
+    fig = go.Figure()
+    for name, val, color in parts:
+        if val > 0.05:
+            fig.add_trace(go.Bar(x=[val], y=["Bonds"], orientation="h", name=f"{name} {val:.0f}%",
+                                 marker=dict(color=color, line=dict(color="#222226", width=2)),
+                                 hovertemplate=f"{name}: {val:.1f}%<extra></extra>"))
+    _layout(fig, 120)
+    fig.update_layout(barmode="stack", margin=dict(t=40, b=5, l=5, r=5))
+    fig.update_xaxes(visible=False, range=[0, 100])
+    fig.update_yaxes(visible=False)
+    return fig
+
+
 # ---------------------------------------------------------------------------
 # Search + build
 # ---------------------------------------------------------------------------
@@ -177,12 +209,27 @@ def _build_report(fund: dict, rows: list) -> dict | None:
             _, twin_series = fetch_nav_history(twin_row["code"])
             if twin_series is not None and not twin_series.empty:
                 twin = {"plan_kind": twin_row["plan_kind"], "series": twin_series}
-    report = build_fund_report(fund, meta, series, peers, nifty, twin)
+    report = build_fund_report(fund, meta, series, peers, nifty, twin, details=_fund_details(fund, rows))
     report["candidates_considered"] = len(candidates)
     report["peer_cap_hit"] = len(candidates) >= MAX_PEERS
     report["peer_calendar_years"] = _median_calendar(peers, list(report["calendar_years"]))
     report["ai_summary"] = mf_ai_summary(report)
     return report
+
+
+def _fund_details(fund: dict, rows: list) -> dict | None:
+    """Holdings, fee, size, managers etc. from the fund's Tickertape page.
+    Tickertape's page is the Direct plan, Growth option, so that version's
+    ISIN is what confirms the page is the right fund. Never fails the report."""
+    try:
+        isins = list(fund.get("isins") or [])
+        dg = fund if (fund.get("plan_kind"), fund.get("option_kind")) == ("direct", "growth") \
+            else find_variant(rows, fund, "direct", "growth")
+        if dg:
+            isins += dg.get("isins") or []
+        return fetch_fund_details(fund.get("name") or "", tuple(dict.fromkeys(isins)))
+    except Exception:
+        return None
 
 
 def _median_calendar(peers, labels):
@@ -198,9 +245,33 @@ def _median_calendar(peers, labels):
     return out
 
 
+def _analyse(fund: dict, rows: list):
+    with st.spinner(f"Analysing {fund.get('name')}: downloading NAV history and comparing with similar funds "
+                    "(the first look at a category can take 20-30 seconds)..."):
+        try:
+            st.session_state.mf_report = _build_report(fund, rows)
+        except Exception as e:
+            st.session_state.mf_report = None
+            st.error(f"Error while analysing this fund: {e}")
+
+
+def _pick(fund: dict):
+    """Clicked a fund in the results list: go straight to analysing it."""
+    st.session_state.mf_pending = fund
+    st.session_state.mf_matches = None
+
+
+def _new_search():
+    st.session_state.mf_matches = None
+
+
 def render_mf_mode():
-    if "mf_report" not in st.session_state:
-        st.session_state.mf_report = None
+    """Search flow: type a name and press Enter (or Analyse). One match is
+    analysed straight away; several replace the search box with a list of
+    matches, and clicking one analyses it — no second button."""
+    for key, default in (("mf_report", None), ("mf_matches", None), ("mf_pending", None), ("mf_last_query", "")):
+        if key not in st.session_state:
+            st.session_state[key] = default
 
     with st.spinner("Loading the list of funds from AMFI..."):
         rows = fetch_scheme_list()
@@ -209,29 +280,45 @@ def render_mf_mode():
                  "Try again in a few minutes.")
         return
 
-    col_q, col_btn = st.columns([4, 1])
-    with col_q:
-        query = st.text_input("Search a mutual fund", label_visibility="collapsed", key="mf_query",
-                              placeholder="Search a mutual fund (e.g. Parag Parikh Flexi Cap, HDFC Mid Cap)...")
-    matches = search_schemes(rows, query)
-    selected = None
+    matches = st.session_state.mf_matches
     if matches:
-        selected = st.selectbox(f"{len(matches)} match{'es' if len(matches) != 1 else ''} — pick the exact fund and plan:",
-                                matches, format_func=display_label, key="mf_pick")
-    elif query and len(query.strip()) >= 3:
-        st.caption("No fund matches that. Try fewer words, e.g. just the fund house and type (\"axis small cap\").")
-    with col_btn:
-        analyse = st.button("Analyse", type="primary", use_container_width=True, key="mf_analyse",
-                            disabled=selected is None)
+        q = st.session_state.mf_last_query
+        with st.container(border=True, key="mf_results"):
+            h1, h2 = st.columns([4, 1])
+            with h1:
+                st.markdown(f"<div class='swf-sub' style='padding-top:6px;'>{len(matches)} funds match "
+                            f"<b style='color:{TEXT};'>“{html_escape(q)}”</b> — click one to analyse it</div>",
+                            unsafe_allow_html=True)
+            with h2:
+                st.button("✕ New search", key="mf_new_search", on_click=_new_search, use_container_width=True)
+            for i, fund in enumerate(matches):
+                st.button(display_label(fund), key=f"mf_pick_{i}", type="tertiary",
+                          on_click=_pick, args=(fund,), use_container_width=True)
+    else:
+        with st.form("mf_search", border=False):
+            col_q, col_btn = st.columns([4, 1])
+            with col_q:
+                query = st.text_input("Search a mutual fund", label_visibility="collapsed", key="mf_query",
+                                      value=st.session_state.mf_last_query,
+                                      placeholder="Search a mutual fund (e.g. Parag Parikh Flexi Cap, HDFC Mid Cap) and press Enter")
+            with col_btn:
+                submitted = st.form_submit_button("Analyse", type="primary", use_container_width=True)
+        if submitted:
+            st.session_state.mf_last_query = query
+            found = search_schemes(rows, query, limit=30)
+            if len((query or "").strip()) < 3:
+                st.caption("Type at least 3 letters of the fund's name.")
+            elif not found:
+                st.caption("No fund matches that. Try fewer words, e.g. just the fund house and type (\"axis small cap\").")
+            elif len(found) == 1:
+                st.session_state.mf_pending = found[0]
+            else:
+                st.session_state.mf_matches = found
+                st.rerun()
 
-    if analyse and selected is not None:
-        with st.spinner("Downloading NAV history and comparing with similar funds "
-                        "(the first look at a category can take 20-30 seconds)..."):
-            try:
-                st.session_state.mf_report = _build_report(selected, rows)
-            except Exception as e:
-                st.session_state.mf_report = None
-                st.error(f"Error while analysing this fund: {e}")
+    if st.session_state.mf_pending is not None:
+        fund, st.session_state.mf_pending = st.session_state.mf_pending, None
+        _analyse(fund, rows)
 
     if st.session_state.mf_report:
         render_fund_report(st.session_state.mf_report)
@@ -245,6 +332,88 @@ def _plan_text(report):
     plan = {"direct": "Direct plan", "regular": "Regular plan"}.get(report.get("plan_kind"), "Plan not listed")
     opt = {"growth": "Growth", "idcw": "IDCW (payout)"}.get(report.get("option_kind"), "option not listed")
     return f"{plan} · {opt}"
+
+
+def _render_inside(d: dict, report: dict):
+    is_debt = report.get("asset_class") == "debt"
+    c = st.columns(5 if is_debt and d.get("ytm") else 4)
+    with c[0]: custom_metric("Fund size", f"{inr(d['fund_size_cr'])} Cr" if d.get("fund_size_cr") else "—")
+    with c[1]: custom_metric("Yearly fee (Direct, all-in)", f"{d['fee_total']:.2f}%" if d.get("fee_total") is not None else "—")
+    with c[2]: custom_metric("Number of holdings", str(d.get("n_holdings") or "—"))
+    with c[3]: custom_metric("Top 10 holdings", f"{d['top10_weight']:.0f}% of fund" if d.get("top10_weight") else "—")
+    if is_debt and d.get("ytm"):
+        with c[4]: custom_metric("Current yield", f"{d['ytm']:.2f}%")
+        st.caption("Current yield is roughly what the fund's bonds pay a year at today's prices, before the fee. "
+                   "It's a guide to future returns, not a promise.")
+
+    left, right = st.columns([1.25, 1])
+    with left:
+        st.markdown('<div class="swf-subsection-title">Top 10 holdings</div>', unsafe_allow_html=True)
+        rows = []
+        for h in (d.get("holdings") or [])[:10]:
+            row = {"Holding": h["name"], "% of fund": f"{h['weight']:.2f}%"}
+            if is_debt:
+                row["Rating"] = h.get("rating") or "—"
+            row["Change, 3 months"] = "—" if h.get("change_3m") is None else f"{h['change_3m']:+.2f} pts"
+            rows.append(row)
+        if rows:
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    with right:
+        if d.get("asset_mix"):
+            st.markdown('<div class="swf-subsection-title">What it holds</div>', unsafe_allow_html=True)
+            mix = list(d["asset_mix"].items())
+            top_mix = mix[:5] + ([("Other", sum(v for _, v in mix[5:]))] if len(mix) > 5 else [])
+            st.plotly_chart(bars_chart(top_mix), use_container_width=True, config={"displayModeBar": False}, key="mf_mix")
+        if d.get("sectors"):
+            st.markdown('<div class="swf-subsection-title">Biggest sectors</div>', unsafe_allow_html=True)
+            st.plotly_chart(bars_chart(d["sectors"][:8]), use_container_width=True, config={"displayModeBar": False},
+                            key="mf_sectors")
+
+    if is_debt and d.get("credit"):
+        st.markdown('<div class="swf-subsection-title">Quality of the bonds it holds</div>', unsafe_allow_html=True)
+        st.plotly_chart(credit_chart(d["credit"]), use_container_width=True, config={"displayModeBar": False}, key="mf_credit")
+
+    m1, m2 = st.columns(2)
+    with m1:
+        mgrs = d.get("managers") or []
+        body = "".join(
+            f"<div style='margin-bottom:8px;'><b style='color:{TEXT};'>{html_escape(m['name'])}</b>"
+            + (f"<span style='color:{MUTED};'> · {m['years']:g} years' experience</span>" if m.get("years") else "")
+            + (f"<br><span style='color:{MUTED}; font-size:0.85em;'>{html_escape(m.get('qualification') or '')}</span>"
+               if m.get("qualification") else "") + "</div>" for m in mgrs) or "<div class='swf-sub'>Not listed.</div>"
+        card("Fund managers", body)
+    with m2:
+        facts = [("Benchmark", d.get("benchmark")), ("Risk level (SEBI riskometer)", d.get("risk_label")),
+                 ("Exit load", d.get("exit_load_text")),
+                 ("Minimum investment", inr(d["min_investment"]) if d.get("min_investment") else None),
+                 ("Lock-in", _lock_in_text(d.get("lock_in")))]
+        body = "".join(f"<div style='margin-bottom:8px;'><span style='color:{MUTED};'>{k}:</span> "
+                       f"<span style='color:{TEXT}; white-space:pre-line;'>{html_escape(str(val))}</span></div>"
+                       for k, val in facts if val)
+        card("Key facts", body)
+    as_of = f"{d['as_of']:%d %b %Y}" if d.get("as_of") else "latest disclosure"
+    st.caption(f"Holdings as of {as_of}. Holdings, fee, exit load, managers and fund size come from the fund's page on "
+               f"Tickertape ({d.get('url') or 'tickertape.in'}), used for personal research.")
+
+
+def _lock_in_text(v) -> str:
+    # Tickertape gives a bare number; ELSS funds (3-year lock-in) are the
+    # common case, so small numbers read as years and large ones as days.
+    if not v:
+        return "None"
+    return f"{v:g} year{'s' if v != 1 else ''}" if v <= 10 else f"{v:g} days"
+
+
+def _size_fee_line(report) -> str:
+    d = report.get("details") or {}
+    bits = []
+    if d.get("fund_size_cr"):
+        bits.append(f"Fund size {inr(d['fund_size_cr'])} Cr")
+    if d.get("fee_total") is not None:
+        bits.append(f"Yearly fee {d['fee_total']:.2f}%" + (" (Direct plan)" if report.get("plan_kind") == "regular" else ""))
+    if d.get("risk_label"):
+        bits.append(f"{d['risk_label']} risk (SEBI riskometer)")
+    return " · ".join(bits)
 
 
 def render_fund_report(report: dict):
@@ -283,7 +452,9 @@ def render_fund_report(report: dict):
             f'<div style="font-size:1.35em; font-weight:800; margin-top:2px;">{html_escape(report["name"])}</div>'
             f'<div style="color:{MUTED}; font-size:0.9em;">{html_escape(report.get("fund_house") or "")} · {_plan_text(report)}'
             f' · AMFI code {report.get("code")}</div>'
-            f'<div style="margin-top:10px;">{_verdict_tone_pill(v)}</div></div>'
+            + (f'<div style="color:{MUTED}; font-size:0.9em; margin-top:2px;">{html_escape(_size_fee_line(report))}</div>'
+               if _size_fee_line(report) else '')
+            + f'<div style="margin-top:10px;">{_verdict_tone_pill(v)}</div></div>'
             f'<div style="text-align:right; white-space:nowrap;"><div class="swf-num" style="font-size:1.5em; font-weight:800;">₹{report["nav"]:,.2f}</div>'
             f'<div style="color:{MUTED}; font-size:0.8em;">NAV on {nav_date_txt}</div>'
             + (f'<div style="color:{MUTED}; font-size:0.8em;">History since {launch:%b %Y}</div>' if launch is not None else "")
@@ -400,12 +571,28 @@ def render_fund_report(report: dict):
     _section(5, "mf-sec-5", "Cost",
              "Whether you're holding the cheapest version of this fund.")
     _checklist_card("Cost Checks", report["checks"]["Cost"])
-    st.caption("The fund's actual yearly fee (expense ratio) isn't in the free data this app uses, and returns shown are "
-               "already after that fee. Check the fund's factsheet for the exact figure; for most people the Direct plan "
-               "with the Growth option is the cheapest way to hold a fund.")
+    d = report.get("details")
+    if d and d.get("fee_total") is not None:
+        cap = f"Yearly fee {d['fee_total']:.2f}% all-in for the Direct plan"
+        cap += ", so this Regular plan costs more than that." if report.get("plan_kind") == "regular" else "."
+        if d.get("exit_load_text"):
+            cap += f" Exit load: {d['exit_load_text'].splitlines()[0]}"
+            cap += " …" if len(d["exit_load_text"].splitlines()) > 1 else "."
+        st.caption(cap + " All returns in this report are already after the fee.")
+    else:
+        st.caption("The fund's yearly fee couldn't be loaded, so it isn't compared here. Returns shown are already "
+                   "after the fee; for most people the Direct plan with the Growth option is the cheapest way to hold a fund.")
 
-    # ---------------- 6. Verdict ----------------
-    _section(6, "mf-sec-6", "Verdict: Is It Worth Investing In?")
+    # ---------------- 6. Inside the Fund ----------------
+    _section(6, "mf-sec-6", "Inside the Fund", "What the fund owns, who runs it and what it charges.")
+    if not d:
+        st.info("Couldn't load this fund's holdings and fee details from Tickertape right now. The site may be busy, "
+                "or blocking requests from the server this app runs on. Everything else in the report still applies.")
+    else:
+        _render_inside(d, report)
+
+    # ---------------- 7. Verdict ----------------
+    _section(7, "mf-sec-7", "Verdict: Is It Worth Investing In?")
     tone_color = {"green": GREEN, "red": RED}.get(v["tone"], "#F59E0B")
     st.markdown(
         f'<div class="swf-card" style="border-left: 4px solid {tone_color};">'
