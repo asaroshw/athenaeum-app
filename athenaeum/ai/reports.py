@@ -1,6 +1,7 @@
 """Gemini synthesis layer — explains quantitative engine, does not replace it."""
 from __future__ import annotations
 import logging
+import re
 import streamlit as st
 from athenaeum.config import GEMINI_MODEL
 from athenaeum.utils.helpers import style_verdict_text
@@ -19,140 +20,262 @@ def _gemini_key():
     except Exception:
         return ""
 
-def _algorithmic_fallback_report(metrics, ticker):
-    """Deterministic, template-based 8-section narrative used when GEMINI_API_KEY is
-    not configured (or google-genai isn't installed). Mirrors the AI report's section
-    structure using only numbers the pipeline has already computed — nothing invented."""
+# The eight equity write-up sections, in order. The first title in each list
+# is the one the AI is asked to use; the others are accepted variants.
+EQUITY_SECTION_TITLES = {
+    1: ["VALUATION & FAIR VALUE", "VALUATION AND FAIR VALUE", "VALUATION"],
+    2: ["FUTURE GROWTH & OUTLOOK", "FUTURE GROWTH AND OUTLOOK", "FUTURE GROWTH"],
+    3: ["PAST PERFORMANCE & EARNINGS QUALITY", "PAST PERFORMANCE AND EARNINGS QUALITY", "PAST PERFORMANCE"],
+    4: ["FINANCIAL HEALTH & BALANCE SHEET", "FINANCIAL HEALTH AND BALANCE SHEET", "FINANCIAL HEALTH"],
+    5: ["DIVIDEND & CAPITAL ALLOCATION", "DIVIDEND AND CAPITAL ALLOCATION", "DIVIDENDS", "DIVIDEND"],
+    6: ["MANAGEMENT & COMPENSATION", "MANAGEMENT AND COMPENSATION", "MANAGEMENT"],
+    7: ["OWNERSHIP STRUCTURE & INSIDER SENTIMENT", "OWNERSHIP STRUCTURE AND INSIDER SENTIMENT",
+        "OWNERSHIP STRUCTURE", "OWNERSHIP"],
+    8: ["NARRATIVE VERDICT", "VERDICT & SUMMARY", "VERDICT AND SUMMARY", "VERDICT", "SUMMARY"],
+}
+
+_HEADING_START = re.compile(r"^[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*|__)?[ \t]*([1-8])[ \t]*[.):][ \t]*", re.M)
+
+
+def split_report_sections(text: str) -> dict:
+    """Split the 8-section equity write-up into {section number: body}.
+
+    The old splitter only recognised a heading written as plain text at the
+    very start of a line ("2. FUTURE GROWTH"). Both the AI and the built-in
+    template write bold headings ("**2. FUTURE GROWTH & OUTLOOK**"), so the
+    split never happened: section 1 (Valuation) received the WHOLE write-up,
+    including the verdict, and every other section showed "unavailable".
+    This accepts markdown headings (#, **, __), title or upper case, "&" or
+    "and", and a body on the same line or the next. A section that's absent
+    is simply missing from the result; text before the first heading is
+    ignored.
+    """
+    if not text:
+        return {}
+    found = []  # (heading_start, body_start, number)
+    for m in _HEADING_START.finditer(text):
+        n = int(m.group(1))
+        rest = text[m.end(): m.end() + 120]
+        upper = rest.upper()
+        title = next((t for t in EQUITY_SECTION_TITLES[n] if upper.startswith(t)), None)
+        if title is None:
+            continue
+        body_start = m.end() + len(title)
+        # Skip the rest of a longer heading line (e.g. "FAIR VALUE**", ":", " —").
+        tail = re.match(r"[^\n*_:—–-]{0,40}?(?:\*\*|__)?[ \t]*[:—–-]?[ \t]*", text[body_start:])
+        if tail and ("**" in tail.group(0) or "__" in tail.group(0) or tail.group(0).strip(" \t") in ("", ":", "—", "–", "-")):
+            body_start += tail.end()
+        found.append((m.start(), body_start, n))
+    sections = {}
+    for i, (_, body_start, n) in enumerate(found):
+        end = found[i + 1][0] if i + 1 < len(found) else len(text)
+        body = text[body_start:end].strip().strip("*_").strip()
+        if body and n not in sections:
+            sections[n] = body
+    return sections
+
+
+def _plain_check(label):
+    """'Reasonable P/E (<25x)' -> 'reasonable P/E' for use mid-sentence."""
+    text = re.sub(r"\s*\([^)]*\)", "", str(label)).strip()
+    # lower-case ordinary words; keep acronyms like P/E, ROE, YoY, EV/EBITDA
+    return " ".join(w if (sum(ch.isupper() for ch in w) > 1 or "/" in w) else w.lower() for w in text.split())
+
+
+def _fmt_money(cur, v):
+    try:
+        return f"{cur}{float(v):,.0f}"
+    except (TypeError, ValueError):
+        return None
+
+
+def _algorithmic_fallback_report(metrics, ticker, reason="no_key"):
+    """Built-in, template-based write-up used when the AI isn't available.
+    Uses only figures the app has already worked out — nothing invented —
+    and leaves a section out entirely when there's nothing real to say,
+    instead of filling it with "outside this model's scope". `reason` is
+    "no_key" (no GEMINI_API_KEY set) or "error" (the AI call failed)."""
+    from athenaeum.utils.helpers import to_float
     pred = metrics.get('predictive', {}) or {}
     cur = metrics.get('currency', '₹')
+    price = to_float(metrics.get('price'))
     verdict = pred.get('verdict', 'N/A')
-    composite, fundamental = pred.get('composite_score'), pred.get('fundamental_score')
-    intrinsic, technical = pred.get('intrinsic_score'), pred.get('technical_score')
-    pe, pb, ev_ebitda, de = metrics.get('pe_ratio'), metrics.get('pb_ratio'), metrics.get('ev_ebitda'), metrics.get('debt_to_equity')
-    model_used, growth = pred.get('model_used', 'DCF'), pred.get('growth_used')
-    bear, base, bull = pred.get('bear_value'), pred.get('base_value'), pred.get('bull_value')
-    news_titles = [n.get('title', '') for n in (metrics.get('recent_news') or [])[:5] if n.get('title')]
-    order_hits = metrics.get('order_book_hits') or []
+    secs = {}
 
-    def sec(n, title, body):
-        return f"**{n}. {title}**\n{body}\n"
+    base, bear, bull = (to_float(pred.get(k)) for k in ('base_value', 'bear_value', 'bull_value'))
+    multiples = [f"{label} {to_float(metrics.get(key)):.1f}x" for key, label in
+                 (('pe_ratio', 'P/E'), ('pb_ratio', 'P/B'), ('ev_ebitda', 'EV/EBITDA'))
+                 if to_float(metrics.get(key)) is not None]
+    if base and price:
+        gap = (price / base - 1) * 100  # same convention as the fair-value chart
+        v = (f"The model puts fair value at about {_fmt_money(cur, base)}; today's price of "
+             f"{_fmt_money(cur, price)} is about {abs(gap):.0f}% {'above' if gap > 0 else 'below'} that, "
+             f"so the shares look {'expensive' if gap > 0 else 'cheap'} on its numbers.")
+        if bear and bull and abs(bear - bull) > 0.01 * base:
+            v += f" In a weaker case it's {_fmt_money(cur, bear)}; in a stronger one {_fmt_money(cur, bull)}."
+    else:
+        v = ""  # the page itself says there's no fair value; don't repeat it here
+    if multiples:
+        v += (" " if v else "") + "It trades at " + ", ".join(multiples) + "."
+    if v:
+        secs[1] = v
 
-    val_body = (f"The model applies a {model_used} approach with a {growth}% forward growth assumption, "
-                f"producing a base-case fair value of {cur}{base}." if base is not None
-                else "A fair value estimate is not currently available for this name.")
-    if bear is not None and bull is not None:
-        val_body += f" Scenario range — Bear {cur}{bear} / Base {cur}{base} / Bull {cur}{bull}."
-    val_body += f" Trading multiples: P/E {pe if pe is not None else 'N/A'}, P/B {pb if pb is not None else 'N/A'}, EV/EBITDA {ev_ebitda if ev_ebitda is not None else 'N/A'}."
+    g = []
+    if to_float(metrics.get('analyst_growth_pct')) is not None:
+        g.append(f"Analysts expect earnings to grow about {to_float(metrics['analyst_growth_pct']):.0f}% a year.")
+    if to_float(metrics.get('revenue_cagr')) is not None:
+        g.append(f"Sales have grown about {to_float(metrics['revenue_cagr']):.1f}% a year over the years on record.")
+    if metrics.get('order_book_hits'):
+        g.append("Recent news mentions new orders or guidance: " + ", ".join(metrics['order_book_hits'][:3]) + ".")
+    if g:
+        secs[2] = " ".join(g)
 
-    growth_body = (f"Forward growth assumption used in the model: {growth}%. " if growth is not None else "")
-    growth_body += (f"Recent news carries possible forward catalyst signal(s): {', '.join(order_hits[:4])}."
-                     if order_hits else "No explicit order-book or forward-guidance signal was detected in recent news.")
+    p = []
+    yoy = to_float(metrics.get('pat_yoy'))
+    if yoy is not None:
+        p.append(f"Profit was {'up' if yoy >= 0 else 'down'} {abs(yoy):.1f}% on a year ago.")
+    roe = to_float(metrics.get('roe'))
+    if roe is not None:
+        p.append(f"It earns {roe:.1f}% a year on shareholders' money (return on equity).")
+    nm = to_float(metrics.get('net_margin'))
+    if nm is not None:
+        p.append(f"It keeps {nm:.1f}% of its sales as profit.")
+    if metrics.get('is_turnaround'):
+        p.append("The model flags it as a possible turnaround: losses recently, but the latest quarter was profitable.")
+    if p:
+        secs[3] = " ".join(p)
 
-    perf_body = ("Flagged as a potential turnaround situation by the model." if metrics.get('is_turnaround')
-                 else "No turnaround flag raised by the model.")
-    perf_body += f" Fundamental sub-score: {fundamental if fundamental is not None else 'N/A'}/100."
+    h = []
+    de = to_float(metrics.get('debt_to_equity'))
+    if de is not None:
+        h.append(f"Debt is {de:.2f}x shareholders' money — " +
+                 ("high." if de > 1 else "moderate." if de > 0.5 else "low."))
+    ic = to_float(metrics.get('interest_coverage'))
+    if ic is not None:
+        h.append(f"Operating profit covers interest costs {ic:.1f} times.")
+    if h:
+        secs[4] = " ".join(h)
 
-    fin_body = f"Debt/Equity: {de if de is not None else 'N/A'}."
+    dy = to_float(metrics.get('dividend_yield'))
+    if dy:
+        secs[5] = f"The dividend over the last year works out to {dy:.2f}% of today's price."
+
+    sh = metrics.get('shareholding') or {}
+    if sh and "Data Unavailable" not in sh:
+        parts = [f"{k.lower()} {v:.0f}%" for k, v in sh.items() if isinstance(v, (int, float))]
+        if parts:
+            secs[7] = "Who owns the shares: " + ", ".join(parts) + "."
+
+    comp = pred.get('composite_score')
+    parts = []
+    if pred.get('fundamental_score') is not None:
+        parts.append(f"business quality {pred['fundamental_score']:.0f}/100")
+    if pred.get('intrinsic_score') is not None:
+        parts.append(f"price vs value {pred['intrinsic_score']:.0f}/100")
+    if pred.get('technical_score') is not None:
+        parts.append(f"price trend {pred['technical_score']:.0f}/100")
+    vt = f"Verdict: {verdict}."
+    if comp is not None:
+        vt += f" Overall score {comp:.0f}/100" + (f" ({', '.join(parts)})." if parts else ".")
+    if not pred.get('has_fair_value', True):
+        vt += " Without a fair value estimate the verdict can't go above OBSERVE."
+    checks = [c for key in ('valuation_checks', 'past_checks', 'health_checks')
+              for c in (metrics.get(key) or []) if isinstance(c, (list, tuple)) and len(c) >= 2]
+    good = [c[0] for c in checks if c[1] is True][:3]
+    bad = [c[0] for c in checks if c[1] is False][:3]
+    if good:
+        vt += " Going for it: " + "; ".join(_plain_check(g) for g in good) + "."
+    if bad:
+        vt += " Holding it back: " + "; ".join(_plain_check(b) for b in bad) + "."
+    # (Why the AI write-up isn't shown is captioned by the page itself; `reason`
+    # is kept so callers can tell the two fallback cases apart.)
+    secs[8] = vt
+
+    return "\n".join(f"**{n}. {EQUITY_SECTION_TITLES[n][0]}**\n{body}\n" for n, body in sorted(secs.items()))
+
+
+def _equity_prompt(metrics, ticker):
+    pred = metrics.get('predictive', {}) or {}
+    cur = metrics.get('currency', '₹')
+    news_titles = "; ".join([n['title'] for n in (metrics.get('recent_news') or [])[:5]]) or "No recent headlines found."
+    order_book_note = (f"Forward catalyst signal(s) in recent news: {', '.join(metrics.get('order_book_hits', [])[:4])}."
+                       if metrics.get('order_book_hits') else "No explicit order-book/guidance signal in recent news.")
+    if pred.get('has_fair_value', True) and pred.get('target_price') is not None:
+        fair = (f"Fair value (base) {cur}{pred.get('base_value')}, bear {cur}{pred.get('bear_value')}, "
+                f"bull {cur}{pred.get('bull_value')}; model: {pred.get('model_used')}; growth assumed "
+                f"{pred.get('growth_used')}%.")
+    else:
+        fair = "No fair value could be estimated (not enough financial data) — say so plainly; do not invent one."
+    sh = metrics.get('shareholding') or {}
+    sh_txt = ("unavailable" if (not sh or "Data Unavailable" in sh)
+              else ", ".join(f"{k} {v}%" for k, v in sh.items()))
+    officers = len(metrics.get('company_officers') or [])
+
+    def fv(key, suffix=""):
+        v = metrics.get(key)
+        return "n/a" if v in (None, "N/A", "") else f"{v}{suffix}"
+
+    return (f"Company: {metrics.get('name', ticker)} ({ticker}). Sector: {metrics.get('sector')}, "
+            f"industry: {metrics.get('industry')}.{' TURNAROUND flagged.' if metrics.get('is_turnaround') else ''}\n"
+            f"Price {cur}{metrics.get('price')}. P/E {fv('pe_ratio')}. P/B {fv('pb_ratio')}. EV/EBITDA {fv('ev_ebitda')}.\n"
+            f"{fair}\n"
+            f"Profit growth vs a year ago {fv('pat_yoy')}. Revenue growth per year {fv('revenue_cagr', '%')}. "
+            f"Analyst growth forecast {fv('analyst_growth_pct', '%')}. ROE {fv('roe')}. Net margin {fv('net_margin')}. "
+            f"Operating margin {fv('operating_margin', '%')}.\n"
+            f"Debt/equity {fv('debt_to_equity')}. Interest cover {fv('interest_coverage', 'x')}. "
+            f"Dividend yield {fv('dividend_yield', '%')}.\n"
+            f"Shareholding: {sh_txt}. Officers listed: {officers}.\n"
+            f"{order_book_note}\n"
+            f"Model verdict: {pred.get('verdict')} — overall score {pred.get('composite_score')}/100 "
+            f"(business quality {pred.get('fundamental_score')}, price vs value {pred.get('intrinsic_score')}, "
+            f"price trend {pred.get('technical_score')}).\n"
+            f"Recent headlines: {news_titles}")
+
+
+def generate_equity_narrative(metrics, ticker):
+    """Returns ({section number: text}, source) where source is "ai",
+    "fallback_no_key" or "fallback_error:<error type>". Never raises: an AI failure must
+    not throw away an already-computed analysis."""
+    if not _gemini_key() or genai is None:
+        return split_report_sections(_algorithmic_fallback_report(metrics, ticker, "no_key")), "fallback_no_key"
     try:
-        fin_body += " Leverage appears elevated." if de is not None and float(de) > 1 else " Leverage appears moderate to low." if de is not None else ""
-    except Exception:
-        pass
-
-    verdict_body = f"System Verdict: {verdict}"
-    if composite is not None:
-        verdict_body += f" (composite score {composite}/100 — fundamental {fundamental}, intrinsic {intrinsic}, technical {technical})."
-    if news_titles:
-        verdict_body += f" Recent headlines: {'; '.join(news_titles)}."
-    verdict_body += (" This is a template-generated summary of the quantitative model's own outputs, not an "
-                      "independent AI-authored analysis — configure GEMINI_API_KEY for full narrative synthesis.")
-
-    return "\n".join([
-        sec(1, "VALUATION & FAIR VALUE", val_body),
-        sec(2, "FUTURE GROWTH & OUTLOOK", growth_body),
-        sec(3, "PAST PERFORMANCE & EARNINGS QUALITY", perf_body),
-        sec(4, "FINANCIAL HEALTH & BALANCE SHEET", fin_body),
-        sec(5, "DIVIDEND & CAPITAL ALLOCATION",
-            "Dividend and capital-allocation detail is not modeled quantitatively in this pipeline; "
-            "see the Corporate Events panel above for any declared dividends."),
-        sec(6, "MANAGEMENT & COMPENSATION",
-            "Management-quality and compensation data are outside this model's quantitative scope."),
-        sec(7, "OWNERSHIP STRUCTURE & INSIDER SENTIMENT",
-            "See the Shareholding panel above for the latest promoter/institutional/public split and mutual-fund ownership."),
-        sec(8, "NARRATIVE VERDICT", verdict_body),
-    ])
+        client = genai.Client(api_key=_gemini_key())
+        titles = "\n".join(f"{n}. {t[0]}" for n, t in EQUITY_SECTION_TITLES.items())
+        sys = (
+            "You explain a stock screening model's results to an ordinary Indian investor who is not a "
+            "finance expert. Use plain, everyday words; when a ratio is needed, say in a few words what it "
+            "means. You are not an analyst with access to filings: explain and stress-test only the "
+            "numbers given, and never invent figures.\n"
+            "Write exactly these 8 sections, each starting with its heading on its own line, written "
+            f"exactly like this:\n{titles}\n"
+            "Keep each section to 2-4 sentences. If a section has no data (e.g. no dividend or no "
+            "ownership data), write one short sentence saying so. Section 8 must agree with the model "
+            "verdict you are given. Treat news headlines as weak evidence. If a fair value is given and "
+            "the implied gain is above +150% or the fall beyond -50%, say that looks extreme. Scores are "
+            "model scores, not probabilities."
+        )
+        resp = client.models.generate_content(
+            model=GEMINI_MODEL, contents=_equity_prompt(metrics, ticker),
+            config=types.GenerateContentConfig(system_instruction=sys, temperature=0.2),
+        )
+        sections = split_report_sections(getattr(resp, "text", None) or "")
+        if len(sections) >= 4 and 8 in sections:
+            return sections, "ai"
+        logger.warning("Gemini equity narrative for %s had %d usable sections; using built-in summary.",
+                       ticker, len(sections))
+        why = "reply didn't follow the 8-section format"
+    except Exception as e:
+        logger.warning("Gemini equity narrative failed for %s (%s); using built-in summary.", ticker, e)
+        # Error type and HTTP code only — never the message text, which could echo request details.
+        code = getattr(e, "code", None) or getattr(e, "status_code", None)
+        why = f"{type(e).__name__}{f' {code}' if code else ''}"
+    return split_report_sections(_algorithmic_fallback_report(metrics, ticker, "error")), f"fallback_error:{why}"
 
 
 def generate_comprehensive_report(metrics, ticker):
-    """
-    Equity AI narrative. Mirrors ipo_ai_narrative's fault tolerance: this function
-    used to have no try/except around the Gemini call, unlike the IPO path — a
-    transient API failure (rate limit, timeout, safety block, or a KeyError from
-    the old metrics['x'] direct-indexing below) would raise all the way up to
-    streamlit_app.py, which wraps fetch_stock_data() and this call in the SAME
-    try/except. That meant a flaky AI-narrative call could discard an already
-    fully-computed, successful quantitative analysis and show the user a bare
-    error instead — directly contradicting the "runs fully without any paid API
-    key, falls back to an algorithmic narrative" guarantee, which previously only
-    held when the key was absent, not when a configured key failed at runtime.
-    """
-    if not _gemini_key() or genai is None:
-        return _algorithmic_fallback_report(metrics, ticker)
-    try:
-        client = genai.Client(api_key=_gemini_key())
-        sys = """You are a research narrative synthesis layer over a quantitative screening model.
-You are NOT an independent senior equity analyst with access to filings, auditor notes, or
-segment economics. Explain and stress-test the quantitative outputs only.
-
-Output exactly 8 numbered sections:
-1. VALUATION & FAIR VALUE
-2. FUTURE GROWTH & OUTLOOK
-3. PAST PERFORMANCE & EARNINGS QUALITY
-4. FINANCIAL HEALTH & BALANCE SHEET
-5. DIVIDEND & CAPITAL ALLOCATION
-6. MANAGEMENT & COMPENSATION
-7. OWNERSHIP STRUCTURE & INSIDER SENTIMENT
-8. NARRATIVE VERDICT
-Provide ONLY narrative reasoning — no invented numbers beyond what is given to you.
-
-REALITY CHECKER MANDATE:
-- If implied upside/downside is extreme (beyond +150% or beyond -50%), say so and urge caution.
-- Treat news keyword signals as weak evidence only.
-- Prefer Bear/Base/Bull ranges over any single target price when ranges are provided.
-- State that composite scores are model scores, not calibrated probabilities.
-
-NO BLIND AGREEMENT MANDATE:
-- Quantitative baseline and forward catalysts can disagree; weigh both and explain.
-- Do not upgrade a weak quantitative case purely because of optimistic language."""
-        pred = metrics.get('predictive', {})
-        news_titles = "; ".join([n['title'] for n in (metrics.get('recent_news') or [])[:5]]) or "No recent headlines found."
-        turnaround_note = " TURNAROUND flagged." if metrics.get('is_turnaround') else ""
-        order_book_note = (f" Forward catalyst signal(s) detected in recent news: {', '.join(metrics.get('order_book_hits', [])[:4])}."
-                            if metrics.get('order_book_hits') else " No explicit order-book/guidance signal detected in recent news.")
-
-        currency = metrics.get('currency', '₹')
-        target_display = f"{currency}{pred.get('target_price')}" if pred.get('verdict') != "DON'T BUY" else "N/A (Model Rejected due to strict veto)"
-
-        pmt = (f"Target: {metrics.get('name', ticker)} ({ticker}). Sector: {metrics.get('sector')} "
-               f"(profile: {metrics.get('sector_profile')}).{turnaround_note}{order_book_note} "
-               f"Price: {metrics.get('price')}. P/E: {metrics.get('pe_ratio')}. P/B: {metrics.get('pb_ratio')}. "
-               f"EV/EBITDA: {metrics.get('ev_ebitda')}. Debt/Eq: {metrics.get('debt_to_equity')}. "
-               f"Valuation model used: {pred.get('model_used')}. Forward growth assumption used in the model: "
-               f"{pred.get('growth_used')}%. Quantitative Target Price: {target_display}. "
-               f"System Verdict: {pred.get('verdict')} (composite score {pred.get('composite_score')}/100 — "
-               f"fundamental {pred.get('fundamental_score')}, intrinsic {pred.get('intrinsic_score')}, "
-               f"technical {pred.get('technical_score')}). Recent news headlines: {news_titles}")
-        resp = client.models.generate_content(
-            model=GEMINI_MODEL, contents=pmt,
-            config=types.GenerateContentConfig(system_instruction=sys, temperature=0.2),
-        )
-        text = getattr(resp, "text", None)
-        if not text or not text.strip():
-            logger.warning("Gemini returned an empty equity narrative for %s; using algorithmic fallback.", ticker)
-            return _algorithmic_fallback_report(metrics, ticker)
-        return text
-    except Exception as e:
-        logger.warning("Gemini equity narrative failed for %s (%s); using algorithmic fallback.", ticker, e)
-        return _algorithmic_fallback_report(metrics, ticker)
+    """Backward-compatible text form of generate_equity_narrative."""
+    sections, _ = generate_equity_narrative(metrics, ticker)
+    return "\n".join(f"**{n}. {EQUITY_SECTION_TITLES[n][0]}**\n{body}\n" for n, body in sorted(sections.items()))
 
 
 # ============================================================

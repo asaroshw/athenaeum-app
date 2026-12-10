@@ -93,20 +93,17 @@ def past_performance_checks(m):
     else:
         checks.append(("Positive Earnings Growth (YoY)", None, "YoY earnings growth not available."))
 
-    if yoy is not None and qoq is not None:
-        # Fix 4: compare recent YoY to prior YoY (same timescale)
-        prior_yoy = to_float(m.get("pat_yoy_prior"))
-        if prior_yoy is not None:
-            checks.append(("Accelerating YoY Earnings Growth", yoy > prior_yoy,
-                            f"Recent YoY {yoy:.1f}% vs prior year YoY {prior_yoy:.1f}%"))
-        else:
-            checks.append(("Positive YoY Earnings Growth", yoy > 0,
-                            f"PAT YoY growth of {m.get('pat_yoy')} (prior year unavailable for acceleration check)"))
-    elif yoy is not None or qoq is not None:
-        # One of the two exists but not both — genuinely missing the other,
-        # not a data type this metric doesn't apply to.
-        checks.append(("Accelerating Earnings Growth", None,
-                        "Both YoY and QoQ earnings figures are needed to assess acceleration; only one is available."))
+    # Acceleration needs the PRIOR year's YoY growth as well. When that is
+    # missing this used to fall back to re-testing "YoY > 0" under a second
+    # label — the same number counted twice as two separate checks. Now it is
+    # simply "unknown" instead.
+    prior_yoy = to_float(m.get("pat_yoy_prior"))
+    if yoy is not None and prior_yoy is not None:
+        checks.append(("Earnings Growth Speeding Up", yoy > prior_yoy,
+                        f"Profit growth this year {yoy:.1f}% vs {prior_yoy:.1f}% the year before"))
+    else:
+        checks.append(("Earnings Growth Speeding Up", None,
+                        "Needs two years of growth figures; the earlier year isn't available."))
 
     if roe is not None:
         checks.append(("Strong Return on Equity (>15%)", roe > 15, f"ROE of {roe:.2f}%"))
@@ -194,49 +191,33 @@ def dividend_checks(m):
 
 
 def future_growth_checks(m):
-    """Forward-looking checklist — previously the "Future Growth" AI
-    narrative section had no accompanying checklist card the way Valuation/
-    Past Performance/Financial Health/Dividend all did. Built from data
-    already available elsewhere in the app rather than anything new:
-    analyst consensus growth (falling back to trailing PAT growth when no
-    analyst coverage exists — same hierarchy `growth_pct` itself already
-    uses), revenue CAGR, the growth assumption actually driving the DCF
-    target price, and the ROIC-WACC economic-profit spread.
-
-    `growth_used` and `economic_profit_pct` are pipeline outputs, not raw
-    fetched data — callers should set `m['growth_used']` and
-    `m['economic_profit_pct']` from the predictive-pipeline result before
-    calling this, the same way `m['justified_pb']` is already threaded
-    through after the pipeline runs.
+    """Forward-looking checklist: analyst consensus growth (only when an
+    analyst forecast exists), revenue growth trajectory, and the ROIC-WACC
+    economic-profit spread. `m['economic_profit_pct']` is a pipeline output,
+    so callers set it from the predictive-pipeline result before calling.
     """
     analyst_g = to_float(m.get('analyst_growth_pct'))
-    pat_yoy = to_float(m.get('pat_yoy'))
     rev_cagr = to_float(m.get('revenue_cagr'))
-    growth_used = to_float(m.get('growth_used'))
     econ_profit = to_float(m.get('economic_profit_pct'))
     checks = []
 
-    growth_signal = analyst_g if analyst_g is not None else pat_yoy
-    growth_source = "analyst consensus" if analyst_g is not None else "trailing PAT growth"
-    if growth_signal is not None:
-        checks.append(("Positive Earnings Growth Outlook (>10%)", growth_signal > 10,
-                        f"Growth outlook ({growth_source}): {growth_signal:.1f}%"))
+    # Forward-looking only. This used to fall back to trailing PAT growth when
+    # there was no analyst forecast — the exact figure Past Performance
+    # already tests — so one weak quarter failed three checks across two
+    # sections. It also tested the valuation model's own growth assumption,
+    # which is circular (the model's input grading itself). Both removed.
+    if analyst_g is not None:
+        checks.append(("Analysts Expect Earnings Growth (>10%)", analyst_g > 10,
+                        f"Analyst consensus earnings growth: {analyst_g:.1f}%"))
     else:
-        checks.append(("Positive Earnings Growth Outlook", None,
-                        "No analyst coverage or trailing earnings growth figure available."))
+        checks.append(("Analysts Expect Earnings Growth", None,
+                        "No analyst forecast available for this company."))
 
     if rev_cagr is not None:
         checks.append(("Healthy Revenue Growth Trajectory (>8% CAGR)", rev_cagr > 8,
                         f"Revenue CAGR: {rev_cagr:.1f}%"))
     else:
         checks.append(("Healthy Revenue Growth Trajectory", None, "Revenue CAGR not available."))
-
-    if growth_used is not None:
-        checks.append(("Robust Growth Assumption Backing the Valuation (>15%)", growth_used > 15,
-                        f"Growth rate used in the valuation model: {growth_used:.1f}%"))
-    else:
-        checks.append(("Robust Growth Assumption Backing the Valuation", None,
-                        "Valuation model growth assumption not available."))
 
     if econ_profit is not None:
         checks.append(("Creating Economic Value (ROIC above Cost of Capital)", econ_profit > 0,

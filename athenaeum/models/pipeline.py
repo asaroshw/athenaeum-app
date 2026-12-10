@@ -39,11 +39,28 @@ def composite_verdict(fundamental_score, margin_of_safety, tech_score,
     exactly one implementation, and it is the one actually used.
     """
     W_FUNDAMENTAL, W_INTRINSIC, W_TECHNICAL = 0.42, 0.38, 0.20
-    intrinsic_score = min(max(50 + margin_of_safety * 120, 0), 100)
-    intrinsic_score = min(max(intrinsic_score + forced_intrinsic_adjustment, 0), 100)
     tech_score = min(max(tech_score or 0, 0), 100)
     # Qualitative bonus/penalty capped so it can nudge, never dominate
     q_bonus = max(min(qualitative_bonus or 0, 5), -5)
+
+    if margin_of_safety is None:
+        # No fair value could be worked out (too little data). The price-vs-
+        # value part of the score is UNKNOWN, not "very overvalued": it used
+        # to be filled with a 75%-of-price placeholder plus a -30 penalty,
+        # which scored intrinsic value at 0 and dragged the composite down
+        # for reasons that had nothing to do with the company. Score on what
+        # IS known (re-weighted), and cap the verdict at OBSERVE — without a
+        # value estimate there is no basis for a BUY.
+        if fundamental_score is None:
+            composite = min(max(tech_score + q_bonus, 0) * 0.85, 100)
+        else:
+            composite = (W_FUNDAMENTAL * fundamental_score + W_TECHNICAL * tech_score) / (W_FUNDAMENTAL + W_TECHNICAL)
+            composite = min(max(composite + q_bonus, 0), 100)
+        verdict = "DON'T BUY" if (fundamental_score is not None and composite < 40) else "OBSERVE"
+        return round(composite, 1), verdict, None, round(tech_score, 1)
+
+    intrinsic_score = min(max(50 + margin_of_safety * 120, 0), 100)
+    intrinsic_score = min(max(intrinsic_score + forced_intrinsic_adjustment, 0), 100)
 
     if fundamental_score is None:
         # Insufficient fundamental pillars: drop the W_FUNDAMENTAL term entirely
@@ -65,6 +82,11 @@ def composite_verdict(fundamental_score, margin_of_safety, tech_score,
     return round(composite, 1), verdict, round(intrinsic_score, 1), round(tech_score, 1)
 
 VERDICT_RANK = {"DON'T BUY": 0, "OBSERVE": 1, "BUY": 2, "STRONG BUY": 3}
+
+# model_used label when no valuation model had enough data (see run_predictive_pipeline).
+NO_VALUATION_LABEL = "No fair value (not enough data)"
+# Fair values outside (low x price, high x price) are treated as data errors.
+IMPLAUSIBLE_VALUE_RATIO = (0.1, 10.0)
 
 
 def apply_tiered_sanity_veto(verdict, target_price, current_price, notes, growth_pct=None):
@@ -271,14 +293,33 @@ def run_predictive_pipeline(info, hist, fcf_history, sector, industry, fundament
     else:
         intrinsic_value = multi.get("primary_value")
         result["model_used"] = multi.get("primary_name") or "Defensive Haircut"
-    if "Defensive" in str(result["model_used"]):
-        forced_intrinsic_adjustment = -25
     result["valuation_models"] = multi.get("models", {})
 
-    if not intrinsic_value or intrinsic_value <= 0:
-        intrinsic_value = round(current_price * 0.75, 2) if current_price else None
-        result["model_used"] = "Defensive Haircut (no reliable data)"
-        forced_intrinsic_adjustment = -30
+    # "Defensive Haircut" is not a valuation — it is 75% of today's price,
+    # used when no real model had enough data. Showing it as a fair value
+    # produced a fake "33% overvalued" and identical Bear/Base/Bull figures.
+    # Treat it as "no fair value" instead.
+    no_valuation = (not intrinsic_value or intrinsic_value <= 0
+                    or "Defensive" in str(result["model_used"]))
+    # "Book × 0.8" on its own is a floor (80% of book value), not a fair
+    # value — for a non-lender it says nothing about what the business is
+    # worth. Only count it when other methods back it up.
+    if (not no_valuation and not financial and multi.get("n_models", 0) < 2
+            and str(multi.get("primary_name", "")).startswith("Book")):
+        notes.append("Only a book-value floor was available — not enough for a fair value estimate.")
+        no_valuation = True
+    # A "fair value" under a tenth, or over ten times, today's price is
+    # almost always bad input data (e.g. accounts in another currency read
+    # as rupees), not a real 90%+ mispricing. Don't build a verdict on it.
+    if not no_valuation and current_price and not (
+            IMPLAUSIBLE_VALUE_RATIO[0] * current_price <= intrinsic_value <= IMPLAUSIBLE_VALUE_RATIO[1] * current_price):
+        notes.append(f"Fair value estimate ({intrinsic_value:,.2f}) was implausible against the price "
+                     f"({current_price:,.2f}) — likely a data problem, so it was ignored.")
+        no_valuation = True
+    if no_valuation:
+        intrinsic_value = None
+        result["model_used"] = NO_VALUATION_LABEL
+        notes.append("Not enough financial data for a fair value estimate; verdict capped at OBSERVE.")
 
     base_value = intrinsic_value
 
@@ -287,7 +328,7 @@ def run_predictive_pipeline(info, hist, fcf_history, sector, industry, fundament
     bull_g = min(growth_pct * 1.35, growth_pct + 10.0)
     bear_ke = min(ke_pct + 1.5, 20.0)
     bull_ke = max(ke_pct - 1.0, 9.0)
-    if current_price:
+    if current_price and not no_valuation:
         multi_bear = compute_multi_model_values(
             current_price, bear_ke, bear_g, financial, book_value_per_share, dividend_per_share,
             roe_pct, effective_eps, resolved_pe, fcf_history, shares, None, None,
@@ -313,7 +354,7 @@ def run_predictive_pipeline(info, hist, fcf_history, sector, industry, fundament
         bear_value = bull_value = None
 
     target_price = base_value
-    margin_of_safety = (base_value - current_price) / current_price if current_price and base_value else 0
+    margin_of_safety = (base_value - current_price) / current_price if current_price and base_value else None
 
     atr = calculate_atr(hist)
     support = calculate_vwap_support(hist) or (current_price * 0.92)
@@ -368,7 +409,7 @@ def run_predictive_pipeline(info, hist, fcf_history, sector, industry, fundament
     # Confidence: valuation dispersion (CV) + defensive fallback flag
     n_m = multi.get("n_models", 0)
     conf = multi.get("valuation_confidence") or "Low"
-    if "Defensive Haircut" in str(result.get("model_used", "")):
+    if no_valuation:
         conf = "Low"
 
     result.update({
@@ -378,7 +419,8 @@ def run_predictive_pipeline(info, hist, fcf_history, sector, industry, fundament
         "entry_low": entry_low, "entry_high": entry_high, "stop_loss": stop_loss,
         "time_horizon": horizon, "note": " ".join(notes) if notes else None,
         "composite_score": composite, "intrinsic_score": intrinsic_score, "technical_score": tech_score,
-        "margin_of_safety": round(margin_of_safety * 100, 1),
+        "margin_of_safety": round(margin_of_safety * 100, 1) if margin_of_safety is not None else None,
+        "has_fair_value": not no_valuation,
         "discount_rate": round(ke_pct, 1), "growth_used": round(growth_pct, 1),
         "growth_source": growth_source, "confidence": conf, "rfr_source": rfr_source,
         "momentum": momentum,

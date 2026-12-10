@@ -1,7 +1,6 @@
 """Athenaeum Financial Intelligence — Streamlit entrypoint."""
 from __future__ import annotations
 import logging
-import re
 import base64
 import pandas as pd
 import streamlit as st
@@ -20,16 +19,13 @@ from athenaeum.data.ipo import (
 )
 from athenaeum.models.technical import compute_technical_regime_badges
 from athenaeum.ui.components import (
-    custom_metric, card, render_scorecard_badges, verdict_pill, status_pill,
-    price_history_chart, analysis_radar_chart, projection_path_chart,
-    render_52week_range, render_price_summary_cards, render_valuation_spectrum,
-    render_analyst_consensus, extract_highlights, render_highlights_card,
-    render_corporate_events_and_mfs, ownership_donut,
+    custom_metric, card, verdict_pill, status_pill, price_history_chart,
+    render_52week_range, render_analyst_consensus, render_corporate_events_and_mfs, ownership_donut,
     render_technical_regime_badges, render_scenario_matrix,
     render_valuation_bands_chart, render_seasonality_heatmap, render_peer_scatter_chart,
-    snowflake_chart, score_bar_header, narrative_checklist, fair_value_bar_chart, ownership_stacked_bar,
+    snowflake_chart, score_bar_header, narrative_checklist, fair_value_bar_chart,
 )
-from athenaeum.ai.reports import generate_comprehensive_report
+from athenaeum.ai.reports import generate_equity_narrative
 from athenaeum.ui.mutual_fund_view import render_mf_mode
 from athenaeum.models.fundamentals import (
     valuation_checks, past_performance_checks, financial_health_checks, dividend_checks,
@@ -39,15 +35,6 @@ from athenaeum.models.fundamentals import (
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("athenaeum")
 
-
-def _passed_count(checks):
-    """(passed, total) for a checklist — the "2/6"-style count shown in
-    score_bar_header, distinct from score_from_checks' weighted 0-100
-    score (used for the Snowflake axes instead, since that's a magnitude
-    not a checklist tally)."""
-    total = len(checks)
-    passed = sum(1 for c in checks if c[1] is True)
-    return passed, total
 
 st.set_page_config(
     page_title="Athenaeum Financial Intelligence",
@@ -363,11 +350,11 @@ if st.session_state.app_mode == "equity":
         generate_clicked = st.button("Analyse", type="primary", use_container_width=True)
 
 if generate_clicked and stock_input.strip() and st.session_state.app_mode == 'equity':
-    with st.spinner('Compiling metrics, applying sector normalization, and running the composite models...'):
+    with st.spinner('Fetching the company\'s data and running the models...'):
         try:
             rt = resolve_name_to_ticker(stock_input)
             metrics = fetch_stock_data(rt, stock_input)
-            
+
             if metrics is not None and isinstance(metrics, dict):
                 final_ticker = metrics.pop('working_ticker', rt)
             else:
@@ -380,25 +367,89 @@ if generate_clicked and stock_input.strip() and st.session_state.app_mode == 'eq
             # a storage failure.
             save_snapshot(final_ticker, metrics, metrics.get("predictive"))
 
-            ai_text = generate_comprehensive_report(metrics, final_ticker)
-            raw_ai_text = re.sub(r'DYNAMIC_.*?\n', '', ai_text)
-            sections_list = [s.strip() for s in re.split(r'\n+(?=\d+\.\s+(?:VALUATION|FUTURE GROWTH|PAST PERFORMANCE|FINANCIAL HEALTH|DIVIDEND|MANAGEMENT|OWNERSHIP STRUCTURE|NARRATIVE VERDICT))', raw_ai_text, flags=re.IGNORECASE) if s.strip()]
-            if len(sections_list) > 8: sections_list = sections_list[-8:]
-
-            st.session_state.report_data = {"metrics": metrics, "ai_text": ai_text, "narrative_sections": sections_list, "ticker": final_ticker}
+            # {section number: text}. Split by heading, not by position —
+            # see split_report_sections for why the old positional split put
+            # the whole write-up into the Valuation card.
+            narrative_sections, ai_source = generate_equity_narrative(metrics, final_ticker)
+            st.session_state.report_data = {"metrics": metrics, "narrative": narrative_sections,
+                                            "ai_source": ai_source, "ticker": final_ticker}
         except Exception as e:
             st.error(f"Error: {e}")
+
+
+def _fmt_cr(value, currency="₹"):
+    """Rupee amount -> '₹45,000 Cr' / '₹5.10 lakh Cr'. Passes strings through."""
+    v = to_float(value)
+    if v is None:
+        return str(value) if value not in (None, "", "N/A") else "N/A"
+    cr = v / 1e7
+    if abs(cr) >= 1e5:
+        return f"{currency}{cr / 1e5:,.2f} lakh Cr"
+    return f"{currency}{cr:,.0f} Cr"
+
+
+def _fmt_ratio(value, suffix="x"):
+    v = to_float(value)
+    return f"{v:.2f}{suffix}" if v is not None else "N/A"
+
+
+def _check_header(label, checks):
+    """'Valuation Checks 2/3' counting only checks that could be run; checks
+    with no data are shown in the list as '―' but don't count against the
+    score (the old header showed e.g. 0/4 when all four simply had no data)."""
+    known = [c for c in checks if c[1] is not None]
+    if not known:
+        return (f'<div class="swf-score-bar">{html_escape(label)} '
+                f'<span class="score" style="color:{MUTED};">no data</span></div>')
+    return score_bar_header(label, sum(1 for c in known if c[1]), len(known))
+
+
+def _checklist_card(label, checks):
+    st.markdown(f'<div class="swf-card">{_check_header(label, checks)}{narrative_checklist(checks)}</div>',
+                unsafe_allow_html=True)
+
+
+def _section_title(anchor, num, title):
+    st.markdown(f'<div id="{anchor}"></div><div class="swf-section-title"><span class="num">{num}</span>'
+                f'<span class="title">{title}</span></div>', unsafe_allow_html=True)
+
+
+def _score_bar_html(label, score, hint):
+    """One plain horizontal 0-100 bar for the verdict card."""
+    if score is None:
+        return (f"<div style='margin:10px 0 2px 0; font-size:0.85em; color:{TEXT};'>{html_escape(label)}"
+                f"<span style='float:right; color:{MUTED};'>not available</span></div>"
+                f"<div style='font-size:0.72em; color:{MUTED};'>{html_escape(hint)}</div>")
+    s = max(0.0, min(100.0, float(score)))
+    color = GREEN if s >= 60 else (GOLD if s >= 40 else RED)
+    return (f"<div style='margin:10px 0 2px 0; font-size:0.85em; color:{TEXT};'>{html_escape(label)}"
+            f"<span style='float:right; font-weight:700;'>{s:.0f}</span></div>"
+            f"<div style='height:6px; background:{BORDER}; border-radius:3px; overflow:hidden;'>"
+            f"<div style='width:{s:.0f}%; height:100%; background:{color}; border-radius:3px;'></div></div>"
+            f"<div style='font-size:0.72em; color:{MUTED}; margin-top:2px;'>{html_escape(hint)}</div>")
+
 
 if st.session_state.report_data and st.session_state.app_mode == 'equity':
     data = st.session_state.report_data
     m = data['metrics']
     ticker = data['ticker']
-    narrative = data['narrative_sections']
-    def narrative_for(idx): return re.sub(r'^(?:\*\*|__)?\d+\.\s+[A-Z&\s]+(?:\*\*|__)?\n+', '', narrative[idx], flags=re.IGNORECASE).strip() if idx < len(narrative) else "Detailed qualitative breakdown unavailable."
+    narrative = data.get('narrative') or {}
+    ai_source = data.get('ai_source') or ""
 
-    pred = m.get('predictive', {})
+    def narrative_card(title, n):
+        """AI / built-in write-up for section n — only when there is one."""
+        text = narrative.get(n)
+        if text:
+            card(title, f"<p style='color:{TEXT_BODY}; font-size:0.88em; line-height:1.6em; white-space:pre-wrap;'>"
+                        f"{render_ai_markdown(text)}</p>")
+
+    pred = m.get('predictive', {}) or {}
     current_rating = pred.get('verdict', 'OBSERVE')
     currency = m.get('currency', '₹')
+    has_fair_value = bool(pred.get('has_fair_value', pred.get('base_value') is not None)) and pred.get('base_value') is not None
+    company_name = m.get("name") or ticker
+    industry = m.get("industry") if m.get("industry") not in (None, "", "N/A") else None
+    sector = m.get("sector") if m.get("sector") not in (None, "", "N/A") else None
 
     val_checks = m.get('valuation_checks') or valuation_checks(m)
     past_checks = m.get('past_checks') or past_performance_checks(m)
@@ -407,29 +458,22 @@ if st.session_state.report_data and st.session_state.app_mode == 'equity':
     fg_checks = m.get('future_growth_checks') or future_growth_checks(m)
 
     # Snowflake's 5 axes — each a 0-100 weighted score from the same
-    # tri-state checklists already used for the per-section checklist
-    # cards below, via score_from_checks (distinct from the pipeline's own
-    # fundamental_score/intrinsic_score/technical_score, which feed the
-    # separate "Composite Score Radar").
-    sf_value, _, _ = score_from_checks(val_checks)
-    sf_future, _, _ = score_from_checks(fg_checks)
-    sf_past, _, _ = score_from_checks(past_checks)
-    sf_health, _, _ = score_from_checks(health_checks)
-    sf_dividend, _, _ = score_from_checks(div_checks)
+    # tri-state checklists shown in each section (score_from_checks).
     snowflake_scores = {
-        "Value": sf_value, "Future": sf_future, "Past": sf_past,
-        "Health": sf_health, "Dividend": sf_dividend,
+        "Value": score_from_checks(val_checks)[0], "Future": score_from_checks(fg_checks)[0],
+        "Past": score_from_checks(past_checks)[0], "Health": score_from_checks(health_checks)[0],
+        "Dividend": score_from_checks(div_checks)[0],
     }
 
     # ---------------- Sidebar: company header, Snowflake, numbered nav ----------------
     with st.sidebar:
-        mcap_display = m.get('market_cap')
+        mcap_display = _fmt_cr(m.get('market_cap'), currency) if m.get('market_cap') else None
         st.markdown(
-            f'<div class="swf-sidebar-name">{html_escape(m.get("name", "N/A"))}</div>'
-            f'<div class="swf-sidebar-meta">{ticker} &middot; {html_escape(m.get("industry", "N/A"))}</div>'
+            f'<div class="swf-sidebar-name">{html_escape(company_name)}</div>'
+            f'<div class="swf-sidebar-meta">{html_escape(ticker)}{" &middot; " + html_escape(industry) if industry else ""}</div>'
             f'<div class="swf-num" style="font-size:1.3em; font-weight:700; color:{TEXT};">'
             f'{currency}{m.get("price", "N/A")}</div>'
-            + (f'<div class="swf-sidebar-mcap">Market Cap: {html_escape(str(mcap_display))}</div>' if mcap_display else '')
+            + (f'<div class="swf-sidebar-mcap">Market Cap: {html_escape(mcap_display)}</div>' if mcap_display and mcap_display != "N/A" else '')
             + f'<div style="margin-top:10px;">{verdict_pill(current_rating)}</div>',
             unsafe_allow_html=True,
         )
@@ -446,11 +490,9 @@ if st.session_state.report_data and st.session_state.app_mode == 'equity':
             ("6. Management", "sec-6"), ("7. Ownership", "sec-7"),
             ("8. Verdict & Summary", "sec-8"),
         ]
-        nav_html = "<ul class='swf-navlist'>" + "".join(
+        st.markdown("<ul class='swf-navlist'>" + "".join(
             f'<li><a class="swf-navlink" href="#{anchor}">{html_escape(label)}</a></li>'
-            for label, anchor in nav_items
-        ) + "</ul>"
-        st.markdown(nav_html, unsafe_allow_html=True)
+            for label, anchor in nav_items) + "</ul>", unsafe_allow_html=True)
 
     # ---------------- Header ----------------
     st.markdown('<div id="sec-overview"></div>', unsafe_allow_html=True)
@@ -458,336 +500,307 @@ if st.session_state.report_data and st.session_state.app_mode == 'equity':
     with hcol1:
         turnaround_badge = f' {status_pill("Turnaround", tone="orange")}' if m.get('is_turnaround') else ''
         price_str = f"{currency}{m['price']}" if m.get('price') is not None else "N/A"
-        st.markdown(f'<div class="swf-card"><div style="display:flex; justify-content:space-between; align-items:flex-start;"><div><div class="swf-eyebrow">Stocks / {html_escape(m.get("industry","N/A"))}</div><div style="font-size:1.4em; font-weight:800; margin-top:2px;">{html_escape(m.get("name", "N/A"))}</div><div style="color:{MUTED}; font-size:0.9em;">{ticker} Stock Report</div><div style="margin-top:10px;">{verdict_pill(current_rating)}{turnaround_badge}</div></div><div style="text-align:right;"><div class="swf-num" style="font-size:1.6em; font-weight:800;">{price_str}</div></div></div></div>', unsafe_allow_html=True)
+        eyebrow = "Stocks" + (f" / {html_escape(industry)}" if industry else "")
+        st.markdown(f'<div class="swf-card"><div style="display:flex; justify-content:space-between; align-items:flex-start;"><div><div class="swf-eyebrow">{eyebrow}</div><div style="font-size:1.4em; font-weight:800; margin-top:2px;">{html_escape(company_name)}</div><div style="color:{MUTED}; font-size:0.9em;">{html_escape(ticker)} Stock Report</div>{f'<div style="margin-top:10px;">{turnaround_badge}</div>' if turnaround_badge else ''}</div><div style="text-align:right;"><div class="swf-num" style="font-size:1.6em; font-weight:800;">{price_str}</div></div></div></div>', unsafe_allow_html=True)
 
         past_snapshots = get_snapshot_history(ticker, limit=10)
         if len(past_snapshots) > 1:
             with st.expander(f"🕓 Verdict history for {ticker} ({len(past_snapshots)} logged runs)"):
-                st.caption("Logged locally by this app each time it analyses this ticker — its own past "
-                           "outputs, not a restated/point-in-time record of the underlying financial data. "
-                           "Too new to show performance yet; see data/snapshot_store.py for scope.")
+                st.caption("This app's own past verdicts for this stock, logged each time it was analysed.")
                 hist_rows = [{"As of (UTC)": s["as_of_utc"], "Verdict": s["verdict"],
-                              "Composite": s["composite_score"], "Target": s["target_price"],
-                              "Price then": s["current_price"], "Model": s["model_used"]}
+                              "Score": s["composite_score"], "Fair value": s["target_price"],
+                              "Price then": s["current_price"]}
                              for s in past_snapshots]
                 st.dataframe(pd.DataFrame(hist_rows), use_container_width=True, hide_index=True)
 
-        try:
-            render_scorecard_badges(m.get('q_score'), m.get('v_score'), m.get('f_score'))
-        except Exception: pass
-        
-        render_price_summary_cards(m.get('history'), m.get('price'), to_float(m.get('fifty_two_low')), to_float(m.get('fifty_two_high')))
+        # Trend / volume / Nifty-relative tiles. (The older "price summary
+        # cards" showed the same trend and a differently-measured volume
+        # ratio — 0.7x next to 1.20x — so only one set is kept.)
         try:
             render_technical_regime_badges(compute_technical_regime_badges(m.get('history'), m.get('price')))
-        except Exception: pass
-        
+        except Exception:
+            pass
+
         hist_df = m.get('history')
-        if hist_df is not None and not hist_df.empty: st.plotly_chart(price_history_chart(hist_df, currency), use_container_width=True, config={'displayModeBar': False})
+        if hist_df is not None and not hist_df.empty:
+            st.plotly_chart(price_history_chart(hist_df, currency), use_container_width=True, config={'displayModeBar': False})
     with hcol2:
-        with st.container(border=True):
-            st.markdown('<div class="swf-card-title">Snowflake Score</div>', unsafe_allow_html=True)
-            try:
-                st.plotly_chart(snowflake_chart(snowflake_scores, size="large"), use_container_width=True, config={'displayModeBar': False})
-            except Exception: pass
-            st.markdown(
-                "<div style='display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px 14px; font-size:0.78em; color:{m};'>".format(m=MUTED)
-                + "".join(
-                    f"<span>{axis}: <b style='color:{TEXT};'>{int(score) if score is not None else '—'}</b></span>"
-                    for axis, score in snowflake_scores.items()
-                ) + "</div>",
-                unsafe_allow_html=True,
-            )
+        # How the verdict was reached — replaces the second radar chart and
+        # the separate Quality/Valuation/Health x/5 badges, which were two
+        # more scoring systems on top of the Snowflake.
+        comp = pred.get('composite_score')
+        bars = (
+            _score_bar_html("Business quality", pred.get('fundamental_score'),
+                            "Profitability, growth and balance sheet")
+            + _score_bar_html("Price vs value", pred.get('intrinsic_score'),
+                              "Today's price against the model's fair value" if has_fair_value
+                              else "Not enough data for a fair value")
+            + _score_bar_html("Price trend", pred.get('technical_score'), "Recent price momentum")
+        )
+        st.markdown(
+            f"<div class='swf-card'><div class='swf-card-title'>Verdict at a glance</div>"
+            f"<div style='display:flex; align-items:center; gap:10px; margin:6px 0 4px 0;'>{verdict_pill(current_rating)}"
+            + (f"<span style='color:{MUTED}; font-size:0.9em;'>Overall score <b style='color:{TEXT};'>{comp:.0f}</b>/100</span>" if comp is not None else "")
+            + f"</div>{bars}</div>",
+            unsafe_allow_html=True,
+        )
+        notes = [w for w in (m.get('data_warnings') or []) if "converted" in w or "US dollars" in w or "skipped" in w]
+        _dc = m.get('data_completeness')
+        if _dc is not None:
+            _dc_pct = round(float(_dc) * 100 if float(_dc) <= 1 else float(_dc), 0)
+            notes.append(f"{_dc_pct:.0f}% of the financial data the model uses was available.")
+        for n in notes:
+            st.caption(n)
 
-        with st.container(border=True):
-            st.markdown('<div class="swf-card-title">Composite Score Radar</div>', unsafe_allow_html=True)
-            try:
-                st.plotly_chart(analysis_radar_chart(m, pred), use_container_width=True, config={'displayModeBar': False})
-            except Exception: pass
-
-    # ---------------- Recent News & Catalysts ----------------
+    # ---------------- Recent News ----------------
     news_items = m.get('recent_news', [])
     if news_items:
-        news_html = "<ul style='padding-left: 20px; margin-bottom: 0;'>"
-        for item in news_items[:5]:
-            news_html += f"<li style='margin-bottom: 8px;'><a href='{html_escape(item['link'], quote=True)}' target='_blank' style='color:{BLUE}; text-decoration:none;'>{html_escape(item['title'])}</a></li>"
-        news_html += "</ul>"
-    else:
-        news_html = "<div class='swf-sub'>No recent news found for this stock.</div>"
-        
-    card("Recent News & Market Catalysts", news_html)
+        news_html = "<ul style='padding-left: 20px; margin-bottom: 0;'>" + "".join(
+            f"<li style='margin-bottom: 8px;'><a href='{html_escape(item['link'], quote=True)}' target='_blank' "
+            f"style='color:{BLUE}; text-decoration:none;'>{html_escape(item['title'])}</a></li>"
+            for item in news_items[:5]) + "</ul>"
+        card("Recent News", news_html)
     st.markdown("---")
 
     # ---------------- Company Overview ----------------
     st.markdown('<div class="swf-section-title"><span class="title swf-serif">Company Overview</span></div>', unsafe_allow_html=True)
     c1, c2, c3, c4 = st.columns(4)
-    with c1: 
-        custom_metric("Current Price", f"{currency}{m['price']}" if m.get('price') is not None else "N/A")
-        custom_metric("P/E Ratio", f"{m['pe_ratio']}x" if m.get('pe_ratio') not in ["N/A", None] else "N/A")
-    with c2: 
-        custom_metric("P/BV Ratio", f"{m['pb_ratio']}x" if m.get('pb_ratio') not in ["N/A", None] else "N/A")
-        custom_metric("ROE", f"{m['roe']}")
-    with c3: 
-        custom_metric("EV/EBITDA", f"{m['ev_ebitda']}x" if "N/A" not in str(m.get('ev_ebitda', 'N/A')) else str(m.get('ev_ebitda', 'N/A')))
-        custom_metric("PAT Growth (YoY)", f"{m['pat_yoy']}")
-    with c4: 
-        custom_metric("Debt-to-Equity", f"{m['debt_to_equity']}")
+    with c1:
+        custom_metric("Market Cap", _fmt_cr(m.get('market_cap'), currency) if m.get('market_cap') else "N/A")
+        custom_metric("P/E Ratio", _fmt_ratio(m.get('pe_ratio')))
+    with c2:
+        custom_metric("P/BV Ratio", _fmt_ratio(m.get('pb_ratio')))
+        custom_metric("ROE", f"{m.get('roe', 'N/A')}")
+    with c3:
+        ev = m.get('ev_ebitda')
+        custom_metric("EV/EBITDA", _fmt_ratio(ev) if to_float(ev) is not None else str(ev or "N/A"))
+        custom_metric("Profit Growth (YoY)", f"{m.get('pat_yoy', 'N/A')}")
+    with c4:
+        custom_metric("Debt-to-Equity", f"{m.get('debt_to_equity', 'N/A')}")
         custom_metric("EBITDA Margin", f"{m.get('ebitda_margin', 'N/A')}")
-    
+
     render_52week_range(m.get('price'), to_float(m.get('fifty_two_low')), to_float(m.get('fifty_two_high')), currency)
-    
-    card("Overview", f"<p style='color:{TEXT_BODY}; font-size:0.9em; line-height:1.5em;'>{html_escape(str(m.get('business_summary', 'Business summary not available.')))}</p><div class='swf-sub'>Sector: {m.get('sector', 'N/A')} | Industry: {m.get('industry', 'N/A')}</div>")
+
+    summary = m.get('business_summary')
+    if summary and str(summary).strip() not in ("", "None", "N/A"):
+        sub = " | ".join(x for x in [f"Sector: {html_escape(sector)}" if sector else "",
+                                      f"Industry: {html_escape(industry)}" if industry else ""] if x)
+        card("About the Company", f"<p style='color:{TEXT_BODY}; font-size:0.9em; line-height:1.5em;'>{html_escape(str(summary))}</p>"
+                                  + (f"<div class='swf-sub'>{sub}</div>" if sub else ""))
     st.markdown("---")
 
     # ---------------- 1. Valuation ----------------
-    st.markdown('<div id="sec-1"></div><div class="swf-section-title"><span class="num">1</span><span class="title">Valuation</span></div>', unsafe_allow_html=True)
-    _v_passed, _v_total = _passed_count(val_checks)
-    st.markdown(
-        f'<div class="swf-card">{score_bar_header("Valuation Checks", _v_passed, _v_total)}{narrative_checklist(val_checks)}</div>',
-        unsafe_allow_html=True)
-    st.markdown("##### Fair Value Estimate")
-    if pred.get('base_value') and m.get('price'):
+    _section_title("sec-1", 1, "Valuation")
+    _checklist_card("Valuation Checks", val_checks)
+    if has_fair_value and m.get('price'):
+        st.markdown("##### Fair Value Estimate")
         try:
             fv_fig = fair_value_bar_chart(m['price'], pred['base_value'], currency)
             if fv_fig is not None:
                 st.plotly_chart(fv_fig, use_container_width=True, config={'displayModeBar': False})
-            diff_pct = round(((m['price'] - pred['base_value']) / pred['base_value']) * 100, 1) if pred.get('base_value') else None
-            render_valuation_spectrum(m['price'], pred['base_value'], currency)
-            if diff_pct is not None:
-                st.caption(f"Price is approx {abs(diff_pct)}% {'overvalued' if diff_pct > 0 else 'undervalued'} vs the modeled {pred.get('model_used','valuation')} fair value (growth assumption used: {pred.get('growth_used','N/A')}%).")
-        except Exception: pass
-
-    try:
-        render_scenario_matrix(pred.get('bear_value'), pred.get('base_value'), pred.get('bull_value'), m.get('price'), currency)
-    except Exception: pass
-
+            diff_pct = round((m['price'] - pred['base_value']) / pred['base_value'] * 100, 1)
+            n_models = pred.get('n_valuation_models') or 0
+            how = f"an average of {n_models} valuation methods" if n_models >= 2 else "one valuation method"
+            st.caption(f"Today's price is about {abs(diff_pct)}% {'above' if diff_pct > 0 else 'below'} the model's "
+                       f"fair value of {currency}{pred['base_value']:,.2f} — {how}, assuming about "
+                       f"{pred.get('growth_used', 'N/A')}% yearly growth.")
+        except Exception:
+            pass
+        bear, base, bull = (to_float(pred.get(k)) for k in ('bear_value', 'base_value', 'bull_value'))
+        if bear and bull and base and abs(bull - bear) > 0.01 * base:
+            try:
+                render_scenario_matrix(bear, base, bull, m.get('price'), currency)
+            except Exception:
+                pass
+    else:
+        st.info("There isn't enough financial data to estimate a fair value for this company, so the verdict "
+                "doesn't rely on one (and can't go above OBSERVE).")
     render_analyst_consensus(m.get('target_mean_price'), m.get('price'), m.get('recommendation_mean'), currency)
-    card("Valuation & Fair Value", f"<p style='color:{TEXT_BODY}; font-size:0.85em; white-space:pre-wrap;'>{render_ai_markdown(narrative_for(0))}</p>")
+    narrative_card("Valuation — Write-up", 1)
 
-    # ---------------- Elite Graphical UI: advanced institutional charts ----------------
     # Wrapped in an expander (closed by default) so the extra fetches these need
-    # (5-year price history, sector peer snapshot) only run if the user opens it —
-    # the page's initial load stays fast either way.
+    # (5-year price history, sector peer snapshot) only run if the user opens it.
     with st.expander("📊 Advanced Analytics — Valuation Bands · Seasonality · Peer Comparison", expanded=False):
         adv_tab1, adv_tab2, adv_tab3 = st.tabs(["Historical Valuation Bands", "Seasonality Heatmap", "Peer Comparison"])
-        working_ticker = ticker
         with adv_tab1:
             try:
-                ext_hist = fetch_extended_price_history(working_ticker)
+                ext_hist = fetch_extended_price_history(ticker)
                 render_valuation_bands_chart(ext_hist, m.get('price'), m.get('pe_ratio'), m.get('pb_ratio'), currency)
             except Exception: st.caption("Valuation band chart unavailable.")
         with adv_tab2:
             try:
-                ext_hist = fetch_extended_price_history(working_ticker)
+                ext_hist = fetch_extended_price_history(ticker)
                 render_seasonality_heatmap(ext_hist)
             except Exception: st.caption("Seasonality heatmap unavailable.")
         with adv_tab3:
+            roe_val = to_float(m.get('roe'))
             try:
-                roe_val = float(str(m.get('roe', '')).replace('%', '').strip())
-            except Exception:
-                roe_val = None
-            try:
-                peer_data = fetch_peer_comparison_data(m.get('sector_profile'), exclude_ticker=working_ticker)
-                render_peer_scatter_chart(peer_data, m.get('name'), roe_val, m.get('pe_ratio'), m.get('market_cap'))
+                peer_data = fetch_peer_comparison_data(m.get('sector_profile'), exclude_ticker=ticker)
+                render_peer_scatter_chart(peer_data, company_name, roe_val, m.get('pe_ratio'), m.get('market_cap'))
             except Exception: st.caption("Peer comparison unavailable.")
-
     st.markdown("---")
 
     # ---------------- 2. Future Growth ----------------
-    st.markdown('<div id="sec-2"></div><div class="swf-section-title"><span class="num">2</span><span class="title">Future Growth &amp; Outlook</span></div>', unsafe_allow_html=True)
-    _fg_passed, _fg_total = _passed_count(fg_checks)
-    st.markdown(
-        f'<div class="swf-card">{score_bar_header("Future Growth Checks", _fg_passed, _fg_total)}{narrative_checklist(fg_checks)}</div>',
-        unsafe_allow_html=True)
-    fg1, fg2, fg3 = st.columns(3)
-    
-    target_display = f"{currency}{pred.get('target_price')}" if current_rating != "DON'T BUY" else "N/A (Rejected Model)"
-    with fg1: custom_metric(f"Modeled Target ({pred.get('model_used','DCF')})", target_display)
-    with fg2: custom_metric("Est. Time Horizon", pred.get('time_horizon', 'N/A'))
-    with fg3: custom_metric("Growth Assumption Used", f"{pred.get('growth_used','N/A')}%")
-
-    # Cost of capital & capital efficiency. WACC now actually drives a
-    # valuation model (Unlevered FCFF DCF, added alongside this section) for
-    # non-financial companies with EBIT/D&A/Capex data available — it was
-    # previously computed and displayed here but never fed anything. The
-    # pre-existing "Simplified FCF DCF" still correctly discounts at Ke, not
-    # WACC — its cash-flow figure (Operating Cash Flow − Capex) is a
-    # levered, equity-side proxy, and Ke is the conceptually correct rate
-    # for that specific definition; swapping WACC into THAT model would
-    # have paired an unlevered rate with a levered cash flow. Two DCF
-    # variants coexist for exactly this reason, both feeding the blend.
+    _section_title("sec-2", 2, "Future Growth &amp; Outlook")
+    _checklist_card("Future Growth Checks", fg_checks)
     if pred.get('wacc_pct') is not None or pred.get('roic_pct') is not None:
         cc1, cc2, cc3 = st.columns(3)
         with cc1:
-            custom_metric("WACC", f"{pred['wacc_pct']}%" if pred.get('wacc_pct') is not None else "N/A")
+            custom_metric("Return on Capital (ROIC)", f"{pred['roic_pct']}%" if pred.get('roic_pct') is not None else "N/A")
         with cc2:
-            custom_metric("ROIC", f"{pred['roic_pct']}%" if pred.get('roic_pct') is not None else "N/A")
+            custom_metric("Cost of Capital (WACC)", f"{pred['wacc_pct']}%" if pred.get('wacc_pct') is not None else "N/A")
         with cc3:
             ep = pred.get('economic_profit_pct')
-            ep_display = f"{'+' if ep is not None and ep >= 0 else ''}{ep} pp" if ep is not None else "N/A"
-            custom_metric("Economic Profit (ROIC − WACC)", ep_display)
-        st.caption(f"Cost of equity (Ke): {pred.get('audit',{}).get('ke','N/A')}%. Cost of capital (WACC): "
-                   f"{pred.get('wacc_pct','N/A')}%. WACC discounts the 'Unlevered FCFF DCF' model (built from "
-                   "EBIT, tax rate, D&A, Capex, and working-capital change) when that data is available; the "
-                   "'Simplified FCF DCF' model discounts a levered free-cash-flow proxy at Ke instead — both feed "
-                   "the blended target above when available, as independent, differently-constructed cross-checks.")
-    
-    if pred.get('base_value') and m.get('history') is not None:
-        try:
-            st.plotly_chart(projection_path_chart(m['history'], pred['base_value']), use_container_width=True, config={'displayModeBar': False})
-        except Exception: pass
-        
-    card("Future Growth & Outlook Narrative", f"<p style='color:{TEXT_BODY}; font-size:0.85em; white-space:pre-wrap;'>{render_ai_markdown(narrative_for(1))}</p>")
+            custom_metric("Value Created (ROIC − WACC)", f"{'+' if ep is not None and ep >= 0 else ''}{ep} pp" if ep is not None else "N/A")
+        st.caption("What the business earns on the money invested in it, against what that money costs. "
+                   "Above zero means it is creating value for shareholders.")
+    narrative_card("Future Growth — Write-up", 2)
     st.markdown("---")
 
     # ---------------- 3. Past Performance ----------------
-    st.markdown('<div id="sec-3"></div><div class="swf-section-title"><span class="num">3</span><span class="title">Past Performance</span></div>', unsafe_allow_html=True)
-    _pp_passed, _pp_total = _passed_count(past_checks)
-    st.markdown(
-        f'<div class="swf-card">{score_bar_header("Past Performance Checks", _pp_passed, _pp_total)}{narrative_checklist(past_checks)}</div>',
-        unsafe_allow_html=True)
+    _section_title("sec-3", 3, "Past Performance")
+    _checklist_card("Past Performance Checks", past_checks)
     pp1, pp2 = st.columns(2)
-    with pp1: custom_metric("Operating Margin (OPM)", f"{m.get('operating_margin')}%" if m.get('operating_margin') is not None else "N/A")
-    with pp2: custom_metric("Multi-Year Revenue CAGR", f"{m.get('revenue_cagr')}%" if m.get('revenue_cagr') is not None else "N/A")
-    
-    if m.get('pnl_df') is not None and not m['pnl_df'].empty: 
-        st.markdown("##### Profit & Loss (Cr)")
+    with pp1: custom_metric("Operating Margin", f"{m.get('operating_margin')}%" if m.get('operating_margin') is not None else "N/A")
+    with pp2: custom_metric("Revenue Growth (per year)", f"{m.get('revenue_cagr')}%" if m.get('revenue_cagr') is not None else "N/A")
+    if m.get('pnl_df') is not None and not m['pnl_df'].empty:
+        st.markdown(f"##### Profit & Loss ({currency} Cr)")
         st.dataframe(m['pnl_df'], use_container_width=True, hide_index=True)
-    
-    working, not_working = extract_highlights(m, m.get('cf_df'))
-    render_highlights_card(working, not_working)
-    card("Past Performance & Earnings Quality", f"<p style='color:{TEXT_BODY}; font-size:0.85em; white-space:pre-wrap;'>{render_ai_markdown(narrative_for(2))}</p>")
+    narrative_card("Past Performance — Write-up", 3)
     st.markdown("---")
 
     # ---------------- 4. Financial Health ----------------
-    st.markdown('<div id="sec-4"></div><div class="swf-section-title"><span class="num">4</span><span class="title">Financial Health</span></div>', unsafe_allow_html=True)
-    _fh_passed, _fh_total = _passed_count(health_checks)
-    st.markdown(
-        f'<div class="swf-card">{score_bar_header("Financial Health Checks", _fh_passed, _fh_total)}{narrative_checklist(health_checks)}</div>',
-        unsafe_allow_html=True)
+    _section_title("sec-4", 4, "Financial Health")
+    _checklist_card("Financial Health Checks", health_checks)
     if m.get('is_financial_sector'):
-        st.caption("Note: Capital Adequacy Ratio and NPA (asset quality) figures are not available from this data source and are not shown or estimated. The Net Interest Margin above is an approximation.")
-    tab_bs, tab_cf = st.tabs(["Balance Sheet", "Cash Flows"])
-    with tab_bs:
-        if m.get('bs_df') is not None and not m['bs_df'].empty: st.dataframe(m['bs_df'], use_container_width=True, hide_index=True)
-    with tab_cf:
-        if m.get('cf_df') is not None and not m['cf_df'].empty: st.dataframe(m['cf_df'], use_container_width=True, hide_index=True)
-    card("Financial Health & Balance Sheet", f"<p style='color:{TEXT_BODY}; font-size:0.85em; white-space:pre-wrap;'>{render_ai_markdown(narrative_for(3))}</p>")
+        st.caption("For banks and lenders, capital adequacy and bad-loan (NPA) figures aren't available from this "
+                   "data source, so they aren't shown or estimated.")
+    _bs, _cf = m.get('bs_df'), m.get('cf_df')
+    if (_bs is not None and not _bs.empty) or (_cf is not None and not _cf.empty):
+        tab_bs, tab_cf = st.tabs([f"Balance Sheet ({currency} Cr)", f"Cash Flows ({currency} Cr)"])
+        with tab_bs:
+            if _bs is not None and not _bs.empty: st.dataframe(_bs, use_container_width=True, hide_index=True)
+            else: st.caption("Balance sheet not available.")
+        with tab_cf:
+            if _cf is not None and not _cf.empty: st.dataframe(_cf, use_container_width=True, hide_index=True)
+            else: st.caption("Cash flow statement not available.")
+    narrative_card("Financial Health — Write-up", 4)
     st.markdown("---")
 
     # ---------------- 5. Dividend ----------------
-    st.markdown('<div id="sec-5"></div><div class="swf-section-title"><span class="num">5</span><span class="title">Dividend</span></div>', unsafe_allow_html=True)
-    _dv_passed, _dv_total = _passed_count(div_checks)
-    st.markdown(
-        f'<div class="swf-card">{score_bar_header("Dividend Checks", _dv_passed, _dv_total)}{narrative_checklist(div_checks)}</div>',
-        unsafe_allow_html=True)
-    card("Dividend & Capital Allocation", f"<p style='color:{TEXT_BODY}; font-size:0.85em; white-space:pre-wrap;'>{render_ai_markdown(narrative_for(4))}</p>")
+    _section_title("sec-5", 5, "Dividend")
+    _checklist_card("Dividend Checks", div_checks)
+    narrative_card("Dividend — Write-up", 5)
     st.markdown("---")
 
     # ---------------- 6. Management ----------------
-    st.markdown('<div id="sec-6"></div><div class="swf-section-title"><span class="num">6</span><span class="title">Management &amp; Leadership</span></div>', unsafe_allow_html=True)
-    if m.get('company_officers'): 
-        st.dataframe(pd.DataFrame([{"Name": o.get('name', 'N/A'), "Position": o.get('title', 'N/A')} for o in m['company_officers']]), use_container_width=True, hide_index=True)
-    card("Management & Compensation", f"<p style='color:{TEXT_BODY}; font-size:0.85em; white-space:pre-wrap;'>{render_ai_markdown(narrative_for(5))}</p>")
+    _section_title("sec-6", 6, "Management &amp; Leadership")
+    if m.get('company_officers'):
+        st.dataframe(pd.DataFrame([{"Name": o.get('name', 'N/A'), "Position": o.get('title', 'N/A')} for o in m['company_officers']]),
+                     use_container_width=True, hide_index=True)
+    elif not narrative.get(6):
+        st.caption("Management details aren't available from the data source for this company.")
+    narrative_card("Management — Write-up", 6)
     st.markdown("---")
 
     # ---------------- 7. Ownership ----------------
-    st.markdown('<div id="sec-7"></div><div class="swf-section-title"><span class="num">7</span><span class="title">Ownership Structure</span></div>', unsafe_allow_html=True)
-    if m.get('shareholding'):
-        try:
-            own_fig = ownership_stacked_bar(m['shareholding'], currency)
-            if own_fig is not None:
-                st.plotly_chart(own_fig, use_container_width=True, config={'displayModeBar': False})
-        except Exception:
-            pass
-        st.plotly_chart(ownership_donut(m['shareholding']), use_container_width=True, config={'displayModeBar': False})
-        if "Data Unavailable" not in m['shareholding']:
-            st.caption("‘Promoters’ here reflects the data source's insider-holding figure, which approximates but is not identical to official promoter-group disclosure (e.g. does not capture pledging).")
-    render_corporate_events_and_mfs(m.get('calendar'), m.get('mutual_funds'))
-    card("Ownership Analysis", f"<p style='color:{TEXT_BODY}; font-size:0.85em; white-space:pre-wrap;'>{render_ai_markdown(narrative_for(6))}</p>")
+    _section_title("sec-7", 7, "Ownership Structure")
+    shareholding = m.get('shareholding') or {}
+    if shareholding and "Data Unavailable" not in shareholding:
+        st.plotly_chart(ownership_donut(shareholding), use_container_width=True, config={'displayModeBar': False})
+        st.caption("‘Promoters’ here is the data source's insider-holding figure — close to, but not the same as, "
+                   "the official promoter-group disclosure (it doesn't show pledged shares).")
+    else:
+        st.caption("Shareholding data isn't available from the data source for this company.")
+    _mf, _cal = m.get('mutual_funds'), m.get('calendar')
+    if (_mf is not None and not getattr(_mf, "empty", True)) or (_cal is not None and not getattr(_cal, "empty", True)):
+        render_corporate_events_and_mfs(_cal, _mf)
+    narrative_card("Ownership — Write-up", 7)
     st.markdown("---")
 
     # ---------------- 8. Verdict ----------------
-    st.markdown('<div id="sec-8"></div><div class="swf-section-title"><span class="num">8</span><span class="title">Verdict &amp; Summary</span></div>', unsafe_allow_html=True)
-    st.markdown(f"<div style='font-size:1.05em; margin-bottom:8px; display:flex; align-items:center; gap:10px;'><b>Composite System Verdict:</b> {verdict_pill(current_rating)}</div>", unsafe_allow_html=True)
-    _dc = m.get('data_completeness')
-    if _dc is not None:
-        _dc_pct = round(float(_dc) * 100 if float(_dc) <= 1 else float(_dc), 0)
-        _dc_color = GREEN if _dc_pct >= 75 else (GOLD if _dc_pct >= 45 else RED)
-        st.markdown(f"<div style='font-size:0.78em; color:{MUTED}; margin-bottom:14px;'>Fundamental data completeness: <span style='color:{_dc_color}; font-weight:600;'>{_dc_pct:.0f}%</span> — treat the score's precision accordingly.</div>", unsafe_allow_html=True)
+    _section_title("sec-8", 8, "Verdict &amp; Summary")
+    comp = pred.get('composite_score')
+    st.markdown(f"<div style='font-size:1.05em; margin-bottom:12px; display:flex; align-items:center; gap:10px;'>"
+                f"<b>Verdict:</b> {verdict_pill(current_rating)}"
+                + (f"<span style='color:{MUTED}; font-size:0.85em;'>overall score {comp:.0f}/100</span>" if comp is not None else "")
+                + "</div>", unsafe_allow_html=True)
 
-    if current_rating in ["BUY", "STRONG BUY"]:
-        rr_ratio, _entry_mid = compute_risk_reward(pred.get('entry_low'), pred.get('entry_high'), pred.get('target_price'), pred.get('stop_loss'))
+    target = to_float(pred.get('target_price')) if has_fair_value else None
+    if current_rating in ["BUY", "STRONG BUY"] and target:
+        rr_ratio, _entry_mid = compute_risk_reward(pred.get('entry_low'), pred.get('entry_high'), target, pred.get('stop_loss'))
         rr_line = ""
         if rr_ratio is not None:
             rr_color = GREEN if rr_ratio >= 2 else (GOLD if rr_ratio >= 1 else RED)
             rr_line = f"<br><b>Risk / Reward:</b> <span style='color:{rr_color}; font-weight:800;'>1 : {rr_ratio:.2f}</span>"
-        st.markdown(f"<div style='font-size:0.95em; line-height:1.8em; margin-bottom:15px;'><b>Recommended Entry:</b> {pred.get('entry_range')}<br><b>Horizon:</b> {pred.get('time_horizon')}<br><b>Target:</b> {currency}{pred.get('target_price')}<br><b>Stop Loss:</b> {currency}{pred.get('stop_loss')}{rr_line}</div>", unsafe_allow_html=True)
-    elif current_rating == "OBSERVE":
-        st.markdown(f"<div style='font-size:0.95em; line-height:1.8em; margin-bottom:15px;'><b>Target ({pred.get('model_used','DCF')}):</b> {currency}{pred.get('target_price')}</div>", unsafe_allow_html=True)
-    else:
-        st.markdown(f"<div style='font-size:0.95em; line-height:1.8em; margin-bottom:15px; color:{RED};'><b>Rejected Valuation Baseline:</b> {currency}{pred.get('target_price')} (Do Not Trade)</div>", unsafe_allow_html=True)
+        st.markdown(f"<div style='font-size:0.95em; line-height:1.8em; margin-bottom:15px;'><b>Suggested entry:</b> {pred.get('entry_range')}"
+                    f"<br><b>Fair value (target):</b> {currency}{target:,.2f}<br><b>Stop loss:</b> {currency}{pred.get('stop_loss')}"
+                    f"<br><b>Time frame:</b> {pred.get('time_horizon')}{rr_line}</div>", unsafe_allow_html=True)
+    elif target:
+        st.markdown(f"<div style='font-size:0.95em; margin-bottom:15px;'><b>Model fair value:</b> {currency}{target:,.2f}</div>",
+                    unsafe_allow_html=True)
 
-    # --- RECOMMENDED SECTOR ALTERNATIVE ---
     if current_rating in ["DON'T BUY", "OBSERVE"]:
         alt = m.get('best_alternative')
         scan_summary = m.get('alternative_scan_summary')
         if alt:
-            upside_line = (
-                f"<div>Upside to Target: <span style='color:{GREEN};font-weight:700;'>+{alt['upside_pct']}%</span></div>"
-                if alt.get('upside_pct') is not None else ""
-            )
+            upside_line = (f"<div>Upside to fair value: <span style='color:{GREEN};font-weight:700;'>+{alt['upside_pct']}%</span></div>"
+                           if alt.get('upside_pct') is not None else "")
             st.markdown(
                 f"""
                 <div style="background-color: {BLUE}1F; border: 1px solid {BLUE}; border-radius: 12px; padding: 15px; margin-bottom: 20px;">
-                    <div style="color: {BLUE}; font-weight: 700; font-size: 1.05em; margin-bottom: 5px;">💡 Recommended Sector Alternative</div>
+                    <div style="color: {BLUE}; font-weight: 700; font-size: 1.05em; margin-bottom: 5px;">💡 A peer worth a look</div>
                     <div style="font-size: 0.9em; color: {TEXT}; margin-bottom: 8px;">
-                        This stock scored poorly. Run through the same analysis engine, this sector peer currently comes back {verdict_pill(alt.get('verdict'))}:
+                        Run through the same analysis, this sector peer currently comes back {verdict_pill(alt.get('verdict'))}:
                     </div>
                     <div style="display: flex; gap: 20px; font-weight: 600; flex-wrap: wrap; align-items: center;">
                         <div>Stock: <span style="color: {GOLD};">{html_escape(str(alt['name']))} ({html_escape(str(alt['ticker']))})</span></div>
                         <div>Price: {currency}{alt['price']}</div>
                         <div>P/E: {f"{alt['pe']}x" if alt['pe'] != "N/A" else "N/A"}</div>
-                        <div>P/B: {f"{alt['pb']}x" if alt['pb'] != "N/A" else "N/A"}</div>
                         <div>Score: <span style="color:{GREEN};">{alt.get('composite_score')}/100</span></div>
                         {upside_line}
                     </div>
                     <div style="font-size: 0.78em; color: {MUTED}; margin-top: 8px;">
-                        Verdict recomputed live at scan time — search it directly to confirm before acting, as prices and data move.
+                        Search it directly to see its full report before acting — prices and data move.
                     </div>
                 </div>
                 """, unsafe_allow_html=True
             )
         elif scan_summary:
-            st.markdown(
-                f"""
-                <div style="background-color: {CARD_BG}; border: 1px solid {BORDER}; border-radius: 12px; padding: 15px; margin-bottom: 20px;">
-                    <div style="color: {MUTED}; font-size: 0.9em;">🔎 {html_escape(scan_summary)}</div>
-                </div>
-                """, unsafe_allow_html=True
-            )
+            st.caption(f"🔎 {scan_summary}")
 
-    # --- PROS AND CONS CARDS ---
-    all_checks = val_checks + past_checks + health_checks + div_checks
-    pros = [c for c in all_checks if c[1] is True]
-    cons = [c for c in all_checks if c[1] is False]
+    # Strengths / weaknesses: the strongest signals across all sections,
+    # once each (the old lists repeated every check from every section).
+    all_checks = val_checks + fg_checks + past_checks + health_checks + div_checks
+    seen_labels = set()
+    pros, cons = [], []
+    for label, status, desc in all_checks:
+        if status is None or label in seen_labels:
+            continue
+        seen_labels.add(label)
+        (pros if status else cons).append((label, desc))
 
-    def render_pro_con_list(items, is_pro=True):
-        if not items: return "<div class='swf-sub'>None identified based on current data.</div>"
-        html = "<ul style='padding-left: 20px; margin-bottom: 0; font-size: 0.9em;'>"
-        for label, _, desc in items:
-            if is_pro:
-                html += f"<li style='margin-bottom: 8px; color: {TEXT};'><b>{html_escape(str(label))}</b><br><span style='color: {MUTED}; font-size: 0.85em;'>{html_escape(str(desc))}</span></li>"
-            else:
-                html += f"<li style='margin-bottom: 8px; color: {TEXT};'><b style='color: {RED};'>Failed:</b> {html_escape(str(label))}<br><span style='color: {MUTED}; font-size: 0.85em;'>{html_escape(str(desc))}</span></li>"
-        html += "</ul>"
-        return html
+    def _pc_list(items, empty):
+        if not items:
+            return f"<div class='swf-sub'>{empty}</div>"
+        return ("<ul style='padding-left: 20px; margin-bottom: 0; font-size: 0.9em;'>" + "".join(
+            f"<li style='margin-bottom: 8px; color: {TEXT};'><b>{html_escape(str(label))}</b><br>"
+            f"<span style='color: {MUTED}; font-size: 0.85em;'>{html_escape(str(desc))}</span></li>"
+            for label, desc in items[:5]) + "</ul>")
 
     pc1, pc2 = st.columns(2)
-    with pc1: card("✅ Quantitative Strengths", render_pro_con_list(pros, is_pro=True))
-    with pc2: card("⚠️ Quantitative Weaknesses", render_pro_con_list(cons, is_pro=False))
+    with pc1: card("✅ What's going well", _pc_list(pros, "Nothing stood out from the data available."))
+    with pc2: card("⚠️ What to watch", _pc_list(cons, "No checks failed on the data available."))
 
-    card("Narrative Summary", f"<p style='color:{TEXT_BODY}; font-size:0.9em; line-height:1.6em; white-space:pre-wrap;'>{render_ai_markdown(narrative_for(7))}</p>")
-    st.caption("This report combines sector-normalized checklists, a sector-aware intrinsic valuation model, an ATR/volume-profile risk model, a trend-based time estimate, and a lightweight news/catalyst scan.")
+    narrative_card("Summary", 8)
+    if ai_source == "fallback_no_key":
+        st.caption("The AI write-up is switched off, so these summaries come from the app's built-in template. "
+                   "Add GEMINI_API_KEY to the app's secrets on Streamlit Cloud to turn it on.")
+    elif ai_source.startswith("fallback_error"):
+        why = ai_source.split(":", 1)[1] if ":" in ai_source else "unknown error"
+        st.caption(f"The AI write-up didn't work this time ({html_escape(why)}), so the app's built-in summary is shown.")
+    st.caption("This report is a model-based screen of public data, not financial advice.")
+
 
 # ============================================================
 # IPO MODE (Unchanged)

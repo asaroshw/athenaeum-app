@@ -23,6 +23,11 @@ from athenaeum.models.fundamentals import (
 )
 from athenaeum.models.pipeline import run_predictive_pipeline
 from athenaeum.data.rfr import get_dynamic_risk_free_rate
+from athenaeum.data.equity_fallbacks import (
+    first_row_value, shares_from_balance_sheet, ebitda_from_financials, cash_from_balance_sheet,
+    trailing_dividend_per_share, fifty_two_week_range, convert_statement, looks_like_foreign_currency,
+    relevant_news, INFO_MONEY_FIELDS, INFO_MIXED_FIELDS,
+)
 from athenaeum.config import (
     STANDARD_REVENUE_KEYS, BANK_REVENUE_KEYS, INTEREST_INCOME_KEYS,
     EQUITY_RISK_PREMIUM,
@@ -35,7 +40,7 @@ SECTOR_PEERS = {
     "capex_intensive": ["LT.NS", "HAL.NS", "BEL.NS", "SIEMENS.NS", "ABB.NS", "CUMMINSIND.NS"],
     "cyclical": ["BOSCHLTD.NS", "MOTHERSON.NS", "UNOMINDA.NS", "MRF.NS", "TATAMOTORS.NS", "M&M.NS"],
     "materials": ["TATASTEEL.NS", "JSWSTEEL.NS", "HINDALCO.NS", "VEDL.NS", "ULTRACEMCO.NS"],
-    "standard": ["RELIANCE.NS", "TCS.NS", "INFY.NS", "HUL.NS", "ITC.NS"] 
+    "standard": ["RELIANCE.NS", "TCS.NS", "INFY.NS", "HINDUNILVR.NS", "ITC.NS"] 
 }
 
 def resolve_name_to_ticker(stock_input):
@@ -55,6 +60,80 @@ def resolve_name_to_ticker(stock_input):
         logger.warning("Ticker resolve failed for %s: %s", stock_input, e)
     upper = stock_str.upper().replace(" ", "")
     return upper if upper.endswith(('.NS', '.BO')) else upper + '.NS'
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _yahoo_search_meta(ticker: str) -> dict:
+    """Company name / sector / industry from Yahoo's search endpoint — a
+    separate, lighter call than Ticker.info, used to fill those fields when
+    .info comes back empty (see equity_fallbacks.py)."""
+    try:
+        res = requests.get(
+            "https://query2.finance.yahoo.com/v1/finance/search",
+            params={"q": ticker, "quotesCount": 5, "newsCount": 0},
+            headers={'User-Agent': 'Mozilla/5.0'}, timeout=6)
+        if res.status_code == 200:
+            for q in res.json().get('quotes', []):
+                if str(q.get('symbol', '')).upper() == ticker.upper():
+                    return {k: q.get(k) for k in ("longname", "shortname", "sector", "industry",
+                                                   "sectorDisp", "industryDisp")}
+    except Exception as e:
+        logger.debug("Yahoo search meta failed for %s: %s", ticker, e)
+    return {}
+
+
+# Sanity range for rates the app actually converts with; anything outside is
+# treated as a bad quote rather than used.
+_FX_SANE = {("USD", "INR"): (40.0, 250.0), ("EUR", "INR"): (40.0, 300.0), ("GBP", "INR"): (50.0, 350.0)}
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _fx_rate(from_ccy: str, to_ccy: str):
+    """Latest close of the FROM->TO exchange rate, e.g. USD->INR. None if unavailable."""
+    if not from_ccy or not to_ccy or from_ccy == to_ccy:
+        return 1.0
+    try:
+        h = yf.Ticker(f"{from_ccy}{to_ccy}=X").history(period="5d")
+        closes = h["Close"].dropna() if h is not None and not h.empty else None
+        if closes is not None and len(closes):
+            rate = float(closes.iloc[-1])
+            lo, hi = _FX_SANE.get((from_ccy, to_ccy), (0, float("inf")))
+            return rate if lo < rate < hi else None
+    except Exception as e:
+        logger.warning("FX rate %s->%s unavailable: %s", from_ccy, to_ccy, e)
+    return None
+
+
+def _fy_label(col) -> str:
+    """Statement column date -> 'FY25' (Indian fiscal years end in March)."""
+    try:
+        d = pd.Timestamp(col)
+        fy = d.year if d.month <= 3 else d.year + 1
+        return f"FY{fy % 100:02d}"
+    except Exception:
+        return str(col)
+
+
+def _statement_table(df, rows, max_years=4):
+    """Multi-year table (₹ Cr) from a Yahoo statement frame: one row per
+    (label, [source row names]) pair, one column per fiscal year, oldest
+    on the left. Rows with no data at all are dropped."""
+    if df is None or df.empty:
+        return pd.DataFrame()
+    cols = list(df.columns[:max_years])[::-1]
+    out = []
+    for label, keys in rows:
+        key = next((k for k in keys if k in df.index), None)
+        if key is None:
+            continue
+        vals = pd.to_numeric(df.loc[key, cols], errors="coerce")
+        if vals.notna().sum() == 0:
+            continue
+        rec = {"Particulars": label}
+        for c, v in zip(cols, vals):
+            rec[_fy_label(c)] = round(float(v) / 1e7, 2) if pd.notna(v) else None
+        out.append(rec)
+    return pd.DataFrame(out)
 
 
 def fetch_google_news(query_term):
@@ -77,7 +156,10 @@ def fetch_google_news(query_term):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_fmp_data(ticker_clean: str) -> dict:
-    FMP_KEY = st.secrets.get("FMP_API_KEY", "")
+    try:
+        FMP_KEY = st.secrets.get("FMP_API_KEY", "")
+    except Exception:  # no secrets file at all -> FMP simply isn't configured
+        FMP_KEY = ""
     if not FMP_KEY:
         return {}
     BASE = "https://financialmodelingprep.com/api/v3"
@@ -236,6 +318,23 @@ def select_best_sector_alternative(peer_results, threshold=60):
     return None, summary
 
 
+def _dividend_yield_pct(info, price):
+    """Dividend yield in percent. Yahoo switched `dividendYield` from a
+    fraction (0.015) to a percent (1.5) in 2025, so the unambiguous route —
+    dividend per share ÷ price — is preferred; then the still-fractional
+    trailingAnnualDividendYield; then dividendYield read as a percent."""
+    rate = to_float(info.get("dividendRate"))
+    if rate and price:
+        return round(rate / float(price) * 100, 2)
+    trailing = to_float(info.get("trailingAnnualDividendYield"))
+    if trailing is not None and 0 <= trailing < 1:
+        return round(trailing * 100, 2)
+    dy = to_float(info.get("dividendYield"))
+    if dy is not None and dy >= 0:
+        return round(dy, 2)
+    return None
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_stock_data(resolved_ticker, raw_input, scan_for_alternative=True):
     warnings = []
@@ -260,6 +359,8 @@ def fetch_stock_data(resolved_ticker, raw_input, scan_for_alternative=True):
     cf_future = _executor.submit(lambda: yf.Ticker(resolved_ticker).cashflow)
     mf_future = _executor.submit(lambda: yf.Ticker(resolved_ticker).mutualfund_holders)
     cal_future = _executor.submit(lambda: yf.Ticker(resolved_ticker).calendar)
+    div_future = _executor.submit(lambda: yf.Ticker(resolved_ticker).dividends)
+    meta_future = _executor.submit(_yahoo_search_meta, resolved_ticker)
     _executor.shutdown(wait=False)  # queued work still runs; .result() below still blocks per-future as needed
 
     fmp = fmp_future.result()
@@ -277,6 +378,9 @@ def fetch_stock_data(resolved_ticker, raw_input, scan_for_alternative=True):
             info = {}
             warnings.append("yfinance company info failed.")
         data_source = "yfinance"
+    # Did Yahoo's company summary actually arrive? (On Streamlit Cloud it can
+    # come back empty while prices and statements still load.)
+    yahoo_info_ok = bool(info.get("marketCap") or info.get("trailingPE") or info.get("regularMarketPrice"))
 
     # Scrub NaN values safely
     for k, v in list(info.items()):
@@ -317,6 +421,70 @@ def fetch_stock_data(resolved_ticker, raw_input, scan_for_alternative=True):
     info['currentPrice'] = current_price
     
     currency_symbol = "₹"
+
+    # --- BACKFILL WHEN Ticker.info IS EMPTY (see equity_fallbacks.py) ---
+    try:
+        meta = meta_future.result() or {}
+    except Exception:
+        meta = {}
+    if not info.get("longName"):
+        info["longName"] = info.get("shortName") or meta.get("longname") or meta.get("shortname") or None
+    if not info.get("sector") and (meta.get("sectorDisp") or meta.get("sector")):
+        info["sector"] = meta.get("sectorDisp") or meta.get("sector")
+    if not info.get("industry") and (meta.get("industryDisp") or meta.get("industry")):
+        info["industry"] = meta.get("industryDisp") or meta.get("industry")
+
+    def _resolve(fut, label):
+        try:
+            return fut.result()
+        except Exception as e:
+            logger.warning("yfinance %s failed for %s: %s", label, resolved_ticker, e)
+            return None
+    q_fin = _resolve(qf_future, "quarterly_financials")
+    fin = _resolve(fin_future, "financials")
+    bs = _resolve(bal_future, "balance_sheet")
+    cf = _resolve(cf_future, "cashflow")
+
+    # --- STATEMENT CURRENCY (see equity_fallbacks.py module docstring) ---
+    price_ccy = str(info.get("currency") or "INR").upper()
+    fin_ccy = str(info.get("financialCurrency") or "").upper() or None
+    shares_early = info.get("sharesOutstanding") or shares_from_balance_sheet(bs)
+    fx = 1.0
+    fx_assumed = False
+    if data_source != "FMP":
+        if fin_ccy and fin_ccy != price_ccy:
+            fx = _fx_rate(fin_ccy, price_ccy)
+        elif fin_ccy is None and not yahoo_info_ok and price_ccy == "INR" and shares_early and current_price:
+            # Only when Yahoo gave no summary at all — otherwise its own
+            # figures (and financialCurrency, when it differs) are trusted.
+            _rev_raw = first_row_value(fin, list(STANDARD_REVENUE_KEYS) + list(BANK_REVENUE_KEYS))
+            _eq_raw = first_row_value(bs, ['Stockholders Equity', 'Common Stock Equity'])
+            _mcap = current_price * shares_early
+            if looks_like_foreign_currency(_mcap, _rev_raw, _eq_raw):
+                usd = _fx_rate("USD", "INR")
+                if usd and not looks_like_foreign_currency(_mcap, (_rev_raw or 0) * usd, _eq_raw * usd):
+                    fin_ccy, fx = "USD", usd
+                    fx_assumed = True
+    statements_unconverted = False
+    if fx is None:
+        # Currencies differ but no exchange rate: don't mix them.
+        statements_unconverted = True
+        warnings.append(f"Accounts are in {fin_ccy}; no {fin_ccy}->{price_ccy} rate available, "
+                        "so price-based ratios from the accounts are skipped.")
+        fx = 1.0
+    if fx != 1.0:
+        q_fin, fin, bs, cf = (convert_statement(d, fx) for d in (q_fin, fin, bs, cf))
+        for k in INFO_MONEY_FIELDS:
+            if is_valid_metric(info.get(k)):
+                info[k] = float(info[k]) * fx
+        for k in INFO_MIXED_FIELDS:
+            info.pop(k, None)
+        warnings.append(f"Company accounts {'look like they are' if fx_assumed else 'are'} in {fin_ccy}"
+                        f"{' (Yahoo did not say)' if fx_assumed else ''}; converted to rupees at "
+                        f"₹{fx:,.2f} per {fin_ccy}.")
+    if statements_unconverted:
+        for k in INFO_MIXED_FIELDS:
+            info.pop(k, None)
     
     # --- KEY UNIFICATION FOR PIPELINE ---
     # Map differing keys so pipeline.py receives the exact standard variables it expects
@@ -383,12 +551,12 @@ def fetch_stock_data(resolved_ticker, raw_input, scan_for_alternative=True):
     da_latest = capex_latest = nwc_change_latest = None
     fcf_history = None
     pat_qoq, pat_yoy_pct, net_margin_final = None, None, None
+    pat_yoy_prior_pct = info.get("pat_yoy_prior")
     latest_quarter_net_income = None
     revenue_cagr_pct = None
     total_debt_yf = None
 
     try:
-        q_fin = qf_future.result()
         if q_fin is not None and not q_fin.empty and 'Net Income' in q_fin.index:
             ni_series = q_fin.loc['Net Income'].dropna()
             if len(ni_series) > 0:
@@ -402,13 +570,15 @@ def fetch_stock_data(resolved_ticker, raw_input, scan_for_alternative=True):
                 pat_yoy_pct = safe_pct_change(ni_series.iloc[0], ni_series.iloc[4])
                 if pat_yoy_pct is not None:
                     pat_yoy_pct = round(pat_yoy_pct, 2)
+            if len(ni_series) >= 6:
+                _prior = safe_pct_change(ni_series.iloc[1], ni_series.iloc[5])
+                pat_yoy_prior_pct = round(_prior, 2) if _prior is not None else None
             rev_key_found = next((k for k in revenue_keys if k in q_fin.index), None)
             if rev_key_found and len(ni_series) > 0:
                 rev_series = q_fin.loc[rev_key_found].dropna()
                 if len(rev_series) > 0 and rev_series.iloc[0] != 0:
                     net_margin_final = round((ni_series.iloc[0] / rev_series.iloc[0]) * 100, 2)
 
-        fin = fin_future.result()
         if fin is not None and not fin.empty:
             rev_key_found = next((k for k in revenue_keys if k in fin.index), None)
             if rev_key_found and pd.notna(fin.loc[rev_key_found].iloc[0]):
@@ -448,7 +618,6 @@ def fetch_stock_data(resolved_ticker, raw_input, scan_for_alternative=True):
                     if 0 < implied_rate < 0.60:
                         effective_tax_rate_pct = implied_rate * 100
 
-        bs = bal_future.result()
         if bs is not None and not bs.empty:
             for k in ['Stockholders Equity', 'Total Stockholder Equity', 'Common Stock Equity']:
                 if k in bs.index:
@@ -465,7 +634,6 @@ def fetch_stock_data(resolved_ticker, raw_input, scan_for_alternative=True):
                     if len(td_series) > 0:
                         total_debt_yf = float(td_series.iloc[0]); break
 
-        cf = cf_future.result()
         if cf is not None and not cf.empty and 'Free Cash Flow' in cf.index:
             fcf_history = cf.loc['Free Cash Flow'].dropna()
 
@@ -500,33 +668,50 @@ def fetch_stock_data(resolved_ticker, raw_input, scan_for_alternative=True):
                         nwc_change_latest = float(nwc_series.iloc[0])  # keep sign — a source or a use of cash
                         break
 
-        if fin is not None and not fin.empty:
-            col = fin.columns[0]
-            rev_key_found = next((k for k in revenue_keys if k in fin.index), None)
-            pnl_df = pd.DataFrame([
-                {"Particulars": "Net Sales / Total Income", "Amount (₹ Cr)": round(fin.loc[rev_key_found, col] / 10000000, 2) if rev_key_found else "—"},
-                {"Particulars": "Operating Profit", "Amount (₹ Cr)": round(fin.loc['Operating Income', col] / 10000000, 2) if 'Operating Income' in fin.index else "—"},
-                {"Particulars": "Net Profit", "Amount (₹ Cr)": round(fin.loc['Net Income', col] / 10000000, 2) if 'Net Income' in fin.index else "—"}
-            ])
-        if bs is not None and not bs.empty:
-            col = bs.columns[0]
-            bs_df = pd.DataFrame([
-                {"Particulars": "Total Equity", "Amount (₹ Cr)": round(total_eq / 10000000, 2) if total_eq is not None else "—"},
-                {"Particulars": "Total Debt", "Amount (₹ Cr)": round(total_debt_yf / 10000000, 2) if total_debt_yf is not None else "—"},
-                {"Particulars": "Total Assets", "Amount (₹ Cr)": round(total_assets_latest / 10000000, 2) if total_assets_latest is not None else "—"}
-            ])
-        if cf is not None and not cf.empty:
-            col = cf.columns[0]
-            cf_df = pd.DataFrame([
-                {"Particulars": "Operating Cash Flow", "Amount (₹ Cr)": round(cf.loc['Operating Cash Flow', col] / 10000000, 2) if 'Operating Cash Flow' in cf.index else "—"},
-                {"Particulars": "Free Cash Flow", "Amount (₹ Cr)": round(cf.loc['Free Cash Flow', col] / 10000000, 2) if 'Free Cash Flow' in cf.index else "—"}
-            ])
+        # Multi-year tables (₹ Cr, one column per fiscal year) — these used
+        # to show only the latest year, three rows each.
+        pnl_df = _statement_table(fin, [
+            ("Revenue", list(revenue_keys)),
+            ("Operating Profit", ["Operating Income", "EBIT"]),
+            ("Net Profit", ["Net Income", "Net Income Common Stockholders"]),
+        ])
+        bs_df = _statement_table(bs, [
+            ("Total Equity", ["Stockholders Equity", "Common Stock Equity", "Total Stockholder Equity"]),
+            ("Total Debt", ["Total Debt", "Long Term Debt"]),
+            ("Cash & Equivalents", ["Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents"]),
+            ("Total Assets", ["Total Assets"]),
+        ])
+        cf_df = _statement_table(cf, [
+            ("Operating Cash Flow", ["Operating Cash Flow"]),
+            ("Capital Expenditure", ["Capital Expenditure"]),
+            ("Free Cash Flow", ["Free Cash Flow"]),
+        ])
     except Exception as e:
         logger.warning("Financial statement parse failed for %s: %s", resolved_ticker, e)
         warnings.append(f"Statement parse issue: {e}")
 
-    shares_out = info.get("sharesOutstanding")
+    shares_out = info.get("sharesOutstanding") or shares_early
     mcap = info.get("marketCap")
+    if not is_valid_metric(ebitda_val):
+        ebitda_val = ebitda_from_financials(fin)
+    if info.get("totalCash") is None:
+        info["totalCash"] = cash_from_balance_sheet(bs)
+    if info.get("totalDebt") is None and total_debt_yf is not None:
+        info["totalDebt"] = total_debt_yf
+    if info.get("totalEquity") is None and total_eq is not None:
+        info["totalEquity"] = total_eq
+    _lo, _hi = fifty_two_week_range(hist_full)
+    if not is_valid_metric(info.get("fiftyTwoWeekLow")):
+        info["fiftyTwoWeekLow"] = _lo
+    if not is_valid_metric(info.get("fiftyTwoWeekHigh")):
+        info["fiftyTwoWeekHigh"] = _hi
+    if data_source != "FMP" and not is_valid_metric(info.get("dividendRate")):
+        try:
+            _dps = trailing_dividend_per_share(div_future.result())
+        except Exception:
+            _dps = None
+        if _dps:
+            info["dividendRate"] = _dps
     
     if mcap and shares_out and current_price:
         calculated_mcap = shares_out * current_price
@@ -542,6 +727,13 @@ def fetch_stock_data(resolved_ticker, raw_input, scan_for_alternative=True):
     if is_fin and interest_income_latest is not None and interest_exp_latest is not None and total_assets_latest:
         nim_proxy = round(((interest_income_latest - interest_exp_latest) / total_assets_latest) * 100, 2)
 
+    if not is_valid_metric(info.get("trailingEps")) and net_inc is not None and shares_out and not statements_unconverted:
+        info["trailingEps"] = net_inc / shares_out
+    if mcap and not info.get("marketCap"):
+        info["marketCap"] = mcap
+    if bs is not None and info.get("sharesOutstanding") is None and shares_out:
+        info["sharesOutstanding"] = shares_out
+
     trailing_earnings_negative = (net_inc is not None and net_inc < 0) or (info.get('trailingEps') and info.get('trailingEps') < 0)
 
     # A single big QoQ % swing off a deep loss (e.g. -100cr -> -45cr is a "55%
@@ -556,19 +748,20 @@ def fetch_stock_data(resolved_ticker, raw_input, scan_for_alternative=True):
         pat_qoq is None or pat_qoq > 0
     ))
 
-    recent_news = fetch_google_news(f"{info.get('longName', resolved_ticker)} stock news")
+    company_name = info.get("longName") or resolved_ticker
+    recent_news = relevant_news(fetch_google_news(f"{company_name} share price news"), company_name, resolved_ticker)
     business_summary = info.get("longBusinessSummary")
     qualitative_bonus, qualitative_notes = scan_news_sentiment(recent_news, business_summary)
     order_book_hits, growth_pct_from_news = extract_order_book_signal(recent_news, business_summary)
 
     pe_raw = info.get("trailingPE")
-    if not is_valid_metric(pe_raw) and net_inc and mcap:
+    if not is_valid_metric(pe_raw) and net_inc and mcap and not statements_unconverted:
         pe_raw = round(mcap / net_inc, 2)
     elif is_valid_metric(pe_raw):
         pe_raw = round(float(pe_raw), 2)
 
     pb_raw = info.get("priceToBook")
-    if not is_valid_metric(pb_raw) and total_eq and mcap and total_eq > 0:
+    if not is_valid_metric(pb_raw) and total_eq and mcap and total_eq > 0 and not statements_unconverted:
         pb_raw = round(mcap / total_eq, 2)
     elif is_valid_metric(pb_raw):
         pb_raw = round(float(pb_raw), 2)
@@ -603,7 +796,7 @@ def fetch_stock_data(resolved_ticker, raw_input, scan_for_alternative=True):
                 if debt_for_ev is None:
                     debt_for_ev = total_debt_yf if total_debt_yf is not None else 0
                 ev_val = mcap + debt_for_ev - (info.get('totalCash') or 0)
-            if is_valid_metric(ebitda_val) and is_valid_metric(ev_val) and float(ebitda_val) != 0:
+            if is_valid_metric(ebitda_val) and is_valid_metric(ev_val) and float(ebitda_val) > 0 and not statements_unconverted:
                 ev_ebitda = round(float(ev_val) / float(ebitda_val), 2)
             elif is_valid_metric(info.get("ev_ebitda")):
                 ev_ebitda = round(float(info.get("ev_ebitda")), 2)
@@ -633,7 +826,7 @@ def fetch_stock_data(resolved_ticker, raw_input, scan_for_alternative=True):
 
     temp_metrics = {
         'pe_ratio': pe_raw, 'peg_ratio': peg_raw, 'pb_ratio': pb_raw,
-        'pat_yoy': pat_yoy_pct, 'roe': (roe_raw * 100) if roe_is_known else None,
+        'pat_yoy': pat_yoy_pct, 'pat_yoy_prior': pat_yoy_prior_pct, 'roe': (roe_raw * 100) if roe_is_known else None,
         'ev_ebitda': ev_ebitda, 'is_financial_sector': is_fin, 'debt_to_equity': debt_to_equity,
         'interest_coverage': interest_coverage, 'net_margin': net_margin_final, 'pat_qoq': pat_qoq,
         'operating_margin': operating_margin, 'revenue_cagr': revenue_cagr_pct,
@@ -746,7 +939,7 @@ def fetch_stock_data(resolved_ticker, raw_input, scan_for_alternative=True):
         cal_df = None
 
     metrics = {
-        "name": info.get("longName", resolved_ticker), "price": current_price,
+        "name": company_name, "price": current_price,
         "pe_ratio": pe_raw if is_valid_metric(pe_raw) else "N/A",
         "pb_ratio": pb_raw if is_valid_metric(pb_raw) else "N/A",
         "peg_ratio": peg_raw if is_valid_metric(peg_raw) else "N/A",
@@ -760,7 +953,7 @@ def fetch_stock_data(resolved_ticker, raw_input, scan_for_alternative=True):
         "debt_to_equity": debt_to_equity,
         "interest_coverage": interest_coverage,
         "net_margin": f"{net_margin_final}%" if net_margin_final is not None else "N/A",
-        "dividend_yield": round(info.get('dividendYield') * 100, 2) if is_valid_metric(info.get('dividendYield')) else None,
+        "dividend_yield": _dividend_yield_pct(info, current_price),
         "pat_yoy": f"{pat_yoy_pct}%" if pat_yoy_pct is not None else "N/A",
         "pat_qoq": f"{pat_qoq}%" if pat_qoq is not None else "N/A",
         "market_cap": mcap, "sector": sector, "industry": industry,
@@ -788,8 +981,8 @@ def fetch_stock_data(resolved_ticker, raw_input, scan_for_alternative=True):
             "pat_yoy": make_metric(pat_yoy_pct, source="quarterly_financials", period="YoY quarter",
                                    confidence=0.7 if pat_yoy_pct is not None else 0.2),
         },
-        "fifty_two_high": info.get("fiftyTwoWeekHigh", "N/A"),
-        "fifty_two_low": info.get("fiftyTwoWeekLow", "N/A"),
+        "fifty_two_high": info.get("fiftyTwoWeekHigh") if is_valid_metric(info.get("fiftyTwoWeekHigh")) else "N/A",
+        "fifty_two_low": info.get("fiftyTwoWeekLow") if is_valid_metric(info.get("fiftyTwoWeekLow")) else "N/A",
         "business_summary": business_summary,
         "website": info.get("website", "N/A"),
         "company_officers": info.get("companyOfficers", []),
@@ -804,6 +997,7 @@ def fetch_stock_data(resolved_ticker, raw_input, scan_for_alternative=True):
         "predictive": predictive_data, "fair_value": predictive_data['target_price'],
         "currency": currency_symbol, "fundamental_score": fundamental_score,
         "data_source": data_source,
+        "statement_currency": fin_ccy or price_ccy,
     }
 
     # --- SECTOR ALTERNATIVE SCANNER ---
