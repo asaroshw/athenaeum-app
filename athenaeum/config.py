@@ -91,3 +91,10 @@ ORDER_BOOK_KEYWORDS = [
 
 # SECTOR_PEERS is defined and populated in athenaeum.data.equity (not here)
 # to keep peer ticker lists close to their usage context.
+
+# Mutual fund report (models/mutual_fund_analysis.py). Rough long-run Indian
+# inflation, and a "safe" return (about a 10-year government bond yield)
+# used to judge how much extra a fund earned for the risk it took. Both
+# are stated in the report text, so change them here if your view differs.
+MF_INFLATION_PCT = 6.0
+MF_RISK_FREE_PCT = 6.5

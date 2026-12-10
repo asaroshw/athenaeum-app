@@ -36,14 +36,16 @@ def _snowflake_fill_color(avg_score):
     return f"rgb({rgb[0]},{rgb[1]},{rgb[2]})"
 
 
-def snowflake_chart(scores, size="large"):
+def snowflake_chart(scores, size="large", axes=None):
     """The 5-axis 'Snowflake' — Value / Future / Past / Health / Dividend —
     the signature Simply Wall St visual. `scores` is a dict mapping those
     five axis names to a 0-100 score (or None where not computable, treated
     as 0 for the plotted shape so a missing axis doesn't break the chart).
     `size="small"` renders a compact, label-free version for the sidebar.
+    `axes` overrides the axis names (the mutual fund report uses Returns /
+    Peers / Consistency / Safety / Cost).
     """
-    axes = ["Value", "Future", "Past", "Health", "Dividend"]
+    axes = list(axes) if axes else ["Value", "Future", "Past", "Health", "Dividend"]
     vals = [scores.get(a) or 0 for a in axes]
     avg = sum(v for v in vals if v is not None) / max(len([v for v in vals if v is not None]), 1)
     fill_color = _snowflake_fill_color(avg)
@@ -99,9 +101,9 @@ def narrative_checklist(checks):
             icon, cls = "&#9989;", "swf-check-pass"
         else:
             icon, cls = "&#10060;", "swf-check-fail"
-        html += (f'<div class="swf-narrative-check"><span class="icon">{icon}</span>'
+        html += (f'<div class="swf-narrative-check"><span class="icon">{icon}</span><span class="body">'
                  f'<span class="{cls} label">{html_escape(str(label))}:</span> '
-                 f'<span class="detail">{html_escape(str(desc))}</span></div>')
+                 f'<span class="detail">{html_escape(str(desc))}</span></span></div>')
     return html
 
 

@@ -292,3 +292,79 @@ def ipo_ai_narrative(detail: dict, score, verdict, pros, cons, bucket: str = "cu
     except Exception as e:
         return _algorithmic_fallback_ipo_narrative(detail, score, verdict, pros, cons, bucket)
 
+
+
+# ---------------------------------------------------------------------------
+# Mutual fund summary
+# ---------------------------------------------------------------------------
+
+def _fmt_pct(v):
+    return "n/a" if v is None else f"{v:.1f}%"
+
+
+def _algorithmic_fallback_mf_summary(report: dict) -> str:
+    """Plain-language summary built only from the model's own numbers, used
+    when GEMINI_API_KEY isn't configured or the call fails."""
+    v = report["verdict"]
+    st_ = report["stats"]
+    lines = [f"**Verdict: {v['label']}.** {v['headline']}"]
+    lines.append(
+        f"Over the last 3 years it grew {_fmt_pct(st_.get('r3'))} a year"
+        + (f" and over 5 years {_fmt_pct(st_.get('r5'))} a year." if st_.get('r5') is not None else ".")
+    )
+    def lc_first(t):  # "Beat the Nifty 50" -> "beat the Nifty 50" (keeps proper nouns)
+        return t[:1].lower() + t[1:]
+    if v["strengths"]:
+        lines.append("**What's working:** " + "; ".join(lc_first(c[0]) for c in v["strengths"][:3]) + ".")
+    if v["weaknesses"]:
+        lines.append("**What isn't:** " + "; ".join(lc_first(c[0]) for c in v["weaknesses"][:3]) + ".")
+    for a in v["actions"]:
+        lines.append(a)
+    lines.append("*Written from the model's own numbers (no GEMINI_API_KEY configured), not an AI-authored analysis.*")
+    return "\n\n".join(lines)
+
+
+def mf_ai_summary(report: dict) -> str:
+    """Short plain-English explanation of a mutual fund report. The model's
+    verdict is passed in and the AI is told to stay consistent with it — it
+    explains the numbers, it doesn't re-decide them."""
+    if not _gemini_key() or genai is None:
+        return _algorithmic_fallback_mf_summary(report)
+    try:
+        client = genai.Client(api_key=_gemini_key())
+        st_, v, pos = report["stats"], report["verdict"], report["positions"]
+        nifty = report.get("nifty") or {}
+        p3 = pos.get("r3") or {}
+        sys = (
+            "You explain a mutual fund's track record to an ordinary Indian investor who is not a finance "
+            "expert. Use plain, everyday words. Never use jargon such as Sharpe ratio, standard deviation, "
+            "alpha, beta, drawdown, CAGR, XIRR, quartile or percentile — say 'grew X% a year', 'its worst fall', "
+            "'how bumpy the ride was', 'did better than N of M similar funds' instead. "
+            "Write exactly three short sections with these bold headings: **How it has done**, "
+            "**Watch out for**, **Should you invest?**. Keep the whole thing under 200 words. "
+            "Your answer to 'Should you invest?' must agree with the model verdict you are given. "
+            "Use only the numbers given; do not invent any. Mention once that the free data used here "
+            "doesn't include the fund's yearly fee (expense ratio), its holdings or fund manager changes, "
+            "and that past returns don't guarantee future ones."
+        )
+        checks_txt = "; ".join(f"{c[0]}: {'yes' if c[1] else 'no'} ({c[2]})"
+                               for axis in report["checks"].values() for c in axis if c[1] is not None)
+        prompt = (
+            f"Fund: {report['name']} ({report.get('fund_house','')}). Category: {report['category']}. "
+            f"Plan: {report.get('plan_kind') or 'unknown'}, option: {report.get('option_kind') or 'unknown'}.\n"
+            f"Age: {st_['age']:.1f} years. Yearly growth — 1y {_fmt_pct(st_.get('r1'))}, 3y {_fmt_pct(st_.get('r3'))}, "
+            f"5y {_fmt_pct(st_.get('r5'))}, since launch {_fmt_pct(st_.get('since_launch'))}.\n"
+            f"Nifty 50 yearly growth (price only): 3y {_fmt_pct(nifty.get('r3'))}, 5y {_fmt_pct(nifty.get('r5'))}.\n"
+            f"Compared with {report['n_peers']} similar funds over 3 years: beat {p3.get('beaten','n/a')} of {p3.get('n','n/a')}; "
+            f"typical similar fund grew {_fmt_pct(p3.get('median'))} a year.\n"
+            f"Worst fall in last 3 years: {_fmt_pct(st_.get('mdd3'))}. How bumpy (yearly swing): {_fmt_pct(st_.get('vol3'))}.\n"
+            f"Checks: {checks_txt}\n"
+            f"Model verdict: {v['label']} — {v['headline']} Suggested actions: {' '.join(v['actions']) or 'none'}."
+        )
+        resp = client.models.generate_content(
+            model=GEMINI_MODEL, contents=prompt,
+            config=types.GenerateContentConfig(system_instruction=sys, temperature=0.2))
+        return resp.text or _algorithmic_fallback_mf_summary(report)
+    except Exception as e:
+        logger.warning("Gemini MF summary failed: %s", e)
+        return _algorithmic_fallback_mf_summary(report)
