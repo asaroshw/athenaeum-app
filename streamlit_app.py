@@ -30,6 +30,7 @@ from athenaeum.ui.components import (
     snowflake_chart, score_bar_header, narrative_checklist, fair_value_bar_chart, ownership_stacked_bar,
 )
 from athenaeum.ai.reports import generate_comprehensive_report
+from athenaeum.ui.mutual_fund_view import render_mf_mode
 from athenaeum.models.fundamentals import (
     valuation_checks, past_performance_checks, financial_health_checks, dividend_checks,
     future_growth_checks, score_from_checks,
@@ -152,6 +153,7 @@ st.markdown(f"""
         padding: 7px 0; font-size: 0.93em; line-height: 1.5;
     }}
     .swf-narrative-check .icon {{ flex-shrink: 0; }}
+    .swf-narrative-check .body {{ flex: 1; min-width: 0; }}
     .swf-narrative-check .label {{ font-weight: 700; }}
     .swf-narrative-check .detail {{ color: {MUTED}; }}
 
@@ -315,7 +317,7 @@ if logo_b64:
 else:
     st.markdown('<div class="swf-title-container"><div class="swf-title">ATHENAEUM FINANCIAL INTELLIGENCE</div></div>', unsafe_allow_html=True)
 
-m1, m2, m3 = st.columns([1, 1, 3])
+m1, m2, m4, m3 = st.columns([1, 1, 1, 2])
 with m1:
     if st.button("📈  Equity Analysis", use_container_width=True,
                   type="primary" if st.session_state.app_mode == "equity" else "secondary"):
@@ -328,6 +330,11 @@ with m2:
         st.session_state.app_mode   = "ipo"
         st.session_state.selected_ipo = None
         st.session_state.ipo_detail   = None
+        st.rerun()
+with m4:
+    if st.button("🏦  Mutual Funds", use_container_width=True,
+                  type="primary" if st.session_state.app_mode == "mf" else "secondary"):
+        st.session_state.app_mode = "mf"
         st.rerun()
 st.markdown("---")
 
@@ -794,3 +801,9 @@ if st.session_state.app_mode == "ipo":
         with tab_cur: _render_ipo_list_rows(cats.get("current") or [], "current")
         with tab_closed: _render_ipo_list_rows(cats.get("closed") or [], "closed")
         with tab_up: _render_ipo_list_rows(cats.get("upcoming") or [], "upcoming")
+
+# ============================================================
+# MUTUAL FUND MODE
+# ============================================================
+if st.session_state.app_mode == "mf":
+    render_mf_mode()
